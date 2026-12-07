@@ -24,6 +24,15 @@ jobs:
           - { platform: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc, bin_ext: .exe, test: false }
     steps:
       - uses: actions/checkout@v7
+      - name: Version matches tag
+        if: startsWith(github.ref, 'refs/tags/core-v')
+        shell: bash
+        run: |
+          n="${GITHUB_REF_NAME#core-v}"
+          want="0.${n}.0"
+          got="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          echo "tag $GITHUB_REF_NAME expects crate version $want; Cargo.toml has $got"
+          test "$got" = "$want"
       - name: Build Linux in manylinux2014
         if: runner.os == 'Linux'
         shell: bash
