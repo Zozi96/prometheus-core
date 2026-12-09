@@ -558,6 +558,47 @@ fn hook_subcommand_handles_all_five_hosts() {
     let grok_parsed: Value = serde_json::from_slice(&grok_out.stdout).unwrap();
     assert_eq!("deny", grok_parsed["decision"]);
 
+    // Hermes (ADR-0020): secret approve, Tier-1 shell modify, pass `{}`.
+    let hermes_ev = serde_json::json!({
+        "event_name": "PreToolUse",
+        "session_id": "sess-hermes",
+        "cwd": repo,
+        "tool_name": "read_file",
+        "tool_input": {"path": ".env"},
+    });
+    let hermes_out = run_kit_stdin(&["hook", "hermes"], hermes_ev.to_string().as_bytes());
+    assert_eq!(hermes_out.status.code(), Some(0));
+    let hermes_parsed: Value = serde_json::from_slice(&hermes_out.stdout).unwrap();
+    assert_eq!("approve", hermes_parsed["action"], "{hermes_parsed}");
+    let hermes_shell = serde_json::json!({
+        "event_name": "PreToolUse",
+        "session_id": "sess-hermes",
+        "cwd": repo,
+        "tool_name": "terminal",
+        "tool_input": {"command": "cargo test"},
+    });
+    let hermes_shell_out = run_kit_stdin(&["hook", "hermes"], hermes_shell.to_string().as_bytes());
+    assert_eq!(hermes_shell_out.status.code(), Some(0));
+    let hermes_shell_parsed: Value = serde_json::from_slice(&hermes_shell_out.stdout).unwrap();
+    assert_eq!("modify", hermes_shell_parsed["action"], "{hermes_shell_parsed}");
+    assert!(
+        hermes_shell_parsed["args"]["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("compact --mode test")),
+        "{hermes_shell_parsed}"
+    );
+    let hermes_pass = serde_json::json!({
+        "event_name": "PreToolUse",
+        "session_id": "sess-hermes",
+        "cwd": repo,
+        "tool_name": "read_file",
+        "tool_input": {"path": "hello.rs"},
+    });
+    let hermes_pass_out = run_kit_stdin(&["hook", "hermes"], hermes_pass.to_string().as_bytes());
+    assert_eq!(hermes_pass_out.status.code(), Some(0));
+    let hermes_pass_parsed: Value = serde_json::from_slice(&hermes_pass_out.stdout).unwrap();
+    assert_eq!(serde_json::json!({}), hermes_pass_parsed);
+
     // Invalid host exits 2.
     let bad = run_kit(&["hook", "bogus"], None);
     assert_eq!(bad.status.code(), Some(2));
@@ -704,6 +745,7 @@ impl MetricsHome {
             .env_remove("FACTORY_DROID_SESSION_ID")
             .env_remove("MUSE_SESSION_ID")
             .env_remove("GROK_SESSION_ID")
+            .env_remove("HERMES_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env_remove("OPENCODE_SESSION_ID");
         cmd
@@ -2320,6 +2362,13 @@ fn metrics_records_inline_dump_denial_and_aggregates_new_hosts_and_rules() {
         &[("OPENCODE_SESSION_ID", "oc-1")],
     );
     assert_eq!(opencode_cmd.status.code(), Some(0));
+    let hermes_cmd = kit_stdin_env(
+        &home,
+        &["compact", "--no-spillover"],
+        b"squeeze\n",
+        &[("HERMES_SESSION_ID", "hermes-1")],
+    );
+    assert_eq!(hermes_cmd.status.code(), Some(0));
 
     use std::io::Write;
     let mut f = fs::OpenOptions::new().append(true).open(home.metrics_file()).unwrap();
@@ -2342,6 +2391,7 @@ fn metrics_records_inline_dump_denial_and_aggregates_new_hosts_and_rules() {
     assert_eq!(parsed["by_rule"]["shell-denial"]["count"], 1);
     assert_eq!(parsed["by_host"]["antigravity"]["count"], 1);
     assert_eq!(parsed["by_host"]["grok"]["count"], 1);
+    assert_eq!(parsed["by_host"]["hermes"]["count"], 1);
     assert_eq!(parsed["by_host"]["omp"]["count"], 1);
     assert_eq!(parsed["by_host"]["opencode"]["count"], 1);
 }

@@ -25,6 +25,7 @@ pub enum Host {
     Devin,
     Droid,
     Grok,
+    Hermes,
     Muse,
     Omp,
     Opencode,
@@ -44,6 +45,7 @@ pub fn command_host() -> Host {
         ("CLAUDECODE", Host::Claude),
         ("FACTORY_DROID_SESSION_ID", Host::Droid),
         ("GROK_SESSION_ID", Host::Grok),
+        ("HERMES_SESSION_ID", Host::Hermes),
         ("MUSE_SESSION_ID", Host::Muse),
         ("OPENCODE_SESSION_ID", Host::Opencode),
     ] {

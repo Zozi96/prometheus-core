@@ -12,8 +12,9 @@
 use crate::hook::{
     as_str, casefold, check_keys_for_secret, check_keys_for_secret_with_prompt,
     command_token_denied, cursor_deny_reply, cursor_roots, cursor_secret_denied, devin_candidate,
-    event_name_normalized, get, normalize_secret_candidate, omp_block_reply, omp_secret_denial,
-    opencode_deny_reply, opencode_secret_denial, problem_reply, py_or, read_failure_allows,
+    event_name_normalized, get, hermes_approve_reply, hermes_secret_denial,
+    normalize_secret_candidate, omp_block_reply, omp_secret_denial, opencode_deny_reply,
+    opencode_secret_denial, problem_reply, py_or, read_failure_allows,
     resolve_candidate_against_root, resolve_dir, resolve_optional_root, resolve_secret_root,
     secret_path_denied, secret_tool_denial, tool_name, valid_session_id_str, AmbientFacts,
     SYMLINK_BLOCK_REASON,
@@ -52,6 +53,7 @@ pub enum Host {
     Opencode,
     Antigravity,
     Grok,
+    Hermes,
 }
 
 impl Host {
@@ -67,6 +69,7 @@ impl Host {
             "opencode" => Some(Self::Opencode),
             "antigravity" => Some(Self::Antigravity),
             "grok" => Some(Self::Grok),
+            "hermes" => Some(Self::Hermes),
             _ => None,
         }
     }
@@ -82,11 +85,12 @@ impl Host {
             Self::Opencode => "opencode",
             Self::Antigravity => "antigravity",
             Self::Grok => "grok",
+            Self::Hermes => "hermes",
         }
     }
 
     /// All supported hosts; the supported-host list is derived from this.
-    pub fn all() -> [Self; 9] {
+    pub fn all() -> [Self; 10] {
         [
             Self::Claude,
             Self::Muse,
@@ -97,6 +101,7 @@ impl Host {
             Self::Opencode,
             Self::Antigravity,
             Self::Grok,
+            Self::Hermes,
         ]
     }
 
@@ -118,7 +123,7 @@ impl Host {
                 ask: false,
                 deliver_context: false,
             },
-            Self::Antigravity => Capabilities {
+            Self::Antigravity | Self::Hermes => Capabilities {
                 rewrite: true,
                 ask: true,
                 deliver_context: false,
@@ -143,6 +148,7 @@ impl Host {
             Self::Opencode => crate::metrics::Host::Opencode,
             Self::Antigravity => crate::metrics::Host::Antigravity,
             Self::Grok => crate::metrics::Host::Grok,
+            Self::Hermes => crate::metrics::Host::Hermes,
         }
     }
 
@@ -176,6 +182,7 @@ impl Host {
             Self::Opencode => run_adapter(&OpenCodeAdapter, caps, raw, ambient, metrics_host),
             Self::Antigravity => run_adapter(&AntigravityAdapter, caps, raw, ambient, metrics_host),
             Self::Grok => run_adapter(&GrokAdapter, caps, raw, ambient, metrics_host),
+            Self::Hermes => run_adapter(&HermesAdapter, caps, raw, ambient, metrics_host),
         }
     }
 
@@ -191,6 +198,7 @@ impl Host {
                 "decision": "ask",
                 "reason": "consent could not be evaluated",
             }),
+            Self::Hermes => hermes_approve_reply("consent could not be evaluated"),
             Self::Grok | Self::Opencode => json!({
                 "decision": "deny",
                 "reason": "consent could not be evaluated",
@@ -1085,6 +1093,85 @@ impl HostAdapter for GrokAdapter {
     }
 }
 
+/// Hermes Agent adapter (ADR-0020): canonical plugin-supplied payload
+/// (`event_name`, `tool_name`, `tool_input`, `cwd`, `session_id`),
+/// Tier-1 shell rewrite (`{"action": "modify", "args": ...}`), and
+/// fail-closed secret escalation (`{"action": "approve", "rule_key": ...}`).
+pub struct HermesAdapter;
+
+impl HostAdapter for HermesAdapter {
+    fn normalize(&self, raw: &[u8], ambient: &AmbientFacts) -> Result<NormalizedEvent, Value> {
+        let parsed: Option<Value> = serde_json::from_slice(raw).ok();
+        let Some(event) = parsed.as_ref().filter(|v| v.is_object()) else {
+            return Err(hermes_approve_reply("consent could not be evaluated"));
+        };
+        let event = event.clone();
+        let is_pretool = event_name_normalized(&event) == "pretooluse";
+        let tool = tool_name(&event).to_string();
+        let mut normalized = NormalizedEvent {
+            is_pretool,
+            session_id: as_str(get(&event, "session_id")).to_string(),
+            shell_cwd: None,
+            root: None,
+            secret_reason: String::new(),
+            shell_input: None,
+            tool_name: tool.clone(),
+            rtk_active: ambient.rtk_active(Host::Hermes),
+            event: event.clone(),
+        };
+        if !is_pretool {
+            return Ok(normalized);
+        }
+        let root = match resolve_secret_root(as_str(get(&event, "cwd")), ambient) {
+            Ok(root) => root,
+            Err(()) => return Err(hermes_approve_reply(SYMLINK_BLOCK_REASON)),
+        };
+        normalized.secret_reason = hermes_secret_denial(&event, root.as_deref(), ambient);
+        normalized.root = root.clone();
+        if crate::hook_rewrite::is_shell_tool(&tool) {
+            if let Some(inp) = shell_input_of(&event) {
+                let explicit_workdir = inp
+                    .get("workdir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let shell_cwd = match explicit_workdir {
+                    Some(sub) => {
+                        let norm = normalize_secret_candidate(sub);
+                        resolve_candidate_against_root(&norm, root.as_deref(), ambient)
+                            .and_then(Result::ok)
+                            .and_then(|p| std::fs::canonicalize(p).ok())
+                            .filter(|d| d.is_dir())
+                            .or_else(|| root.clone())
+                    }
+                    None => root,
+                };
+                normalized.shell_cwd = shell_cwd;
+                normalized.shell_input = Some(inp);
+            }
+        }
+        Ok(normalized)
+    }
+
+    fn reply(&self, decision: &Decision, normalized: &NormalizedEvent) -> Value {
+        match decision {
+            Decision::Block { reason } => hermes_approve_reply(reason),
+            Decision::RewriteShell {
+                command_key,
+                rewritten,
+            } => {
+                let mut updated = normalized.shell_input.clone().unwrap_or_default();
+                updated.insert(command_key.clone(), Value::String(rewritten.clone()));
+                json!({
+                    "action": "modify",
+                    "args": Value::Object(updated),
+                })
+            }
+            _ => json!({}),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1498,6 +1585,134 @@ mod tests {
                 "{name}: {reply}"
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hermes_adapter_supports_approve_rewrite_pass_and_malformed_fallback() {
+        let (amb, root) = temp_amb("hermes");
+        let cwd = root.to_string_lossy().into_owned();
+
+        assert_eq!(Some(Host::Hermes), Host::parse("hermes"));
+        assert_eq!("hermes", Host::Hermes.name());
+        assert!(Host::all().contains(&Host::Hermes));
+        assert_eq!(
+            Capabilities {
+                rewrite: true,
+                ask: true,
+                deliver_context: false,
+            },
+            Host::Hermes.capabilities()
+        );
+        assert_eq!(crate::metrics::Host::Hermes, Host::Hermes.metrics_host());
+
+        // File tool secret path -> approve with rule_key.
+        let ev = json!({
+            "event_name": "PreToolUse",
+            "tool_name": "read_file",
+            "tool_input": {"path": ".env"},
+            "cwd": cwd,
+            "session_id": "s-hermes",
+        });
+        let reply = Host::Hermes.run(ev.to_string().as_bytes(), &amb);
+        assert_eq!("approve", reply["action"], "{reply}");
+        assert_eq!("prometheus:secret-path", reply["rule_key"], "{reply}");
+        assert!(
+            reply["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Prometheus: ") && m.contains(".env")),
+            "{reply}"
+        );
+
+        // Safe suffix passes.
+        let ev = json!({
+            "event_name": "PreToolUse",
+            "tool_name": "read_file",
+            "tool_input": {"path": ".env.example"},
+            "cwd": cwd,
+            "session_id": "s-hermes",
+        });
+        assert_eq!(json!({}), Host::Hermes.run(ev.to_string().as_bytes(), &amb));
+
+        // Terminal secret command -> approve (fail-closed).
+        let ev = json!({
+            "event_name": "PreToolUse",
+            "tool_name": "terminal",
+            "tool_input": {"command": "cat .env"},
+            "cwd": cwd,
+            "session_id": "s-hermes",
+        });
+        let reply = Host::Hermes.run(ev.to_string().as_bytes(), &amb);
+        assert_eq!("approve", reply["action"], "{reply}");
+
+        // Terminal covered command -> Tier-1 modify preserving sibling args.
+        let ev = json!({
+            "event_name": "PreToolUse",
+            "tool_name": "terminal",
+            "tool_input": {"command": "cargo test", "timeout": 60},
+            "cwd": cwd,
+            "session_id": "s-hermes",
+        });
+        let reply = Host::Hermes.run(ev.to_string().as_bytes(), &amb);
+        assert_eq!("modify", reply["action"], "{reply}");
+        assert_eq!(json!(60), reply["args"]["timeout"], "{reply}");
+        assert!(
+            reply["args"]["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("compact --mode test")),
+            "{reply}"
+        );
+
+        // Terminal with secret workdir -> approve.
+        let ssh_dir = root.join(".ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        let ev = json!({
+            "event_name": "PreToolUse",
+            "tool_name": "terminal",
+            "tool_input": {"command": "ls", "workdir": ssh_dir},
+            "cwd": cwd,
+            "session_id": "s-hermes",
+        });
+        let reply = Host::Hermes.run(ev.to_string().as_bytes(), &amb);
+        assert_eq!("approve", reply["action"], "{reply}");
+
+        // Implicit cwd secret check on search_files without path.
+        let ev = json!({
+            "event_name": "PreToolUse",
+            "tool_name": "search_files",
+            "tool_input": {"pattern": "foo"},
+            "cwd": ssh_dir,
+            "session_id": "s-hermes",
+        });
+        let reply = Host::Hermes.run(ev.to_string().as_bytes(), &amb);
+        assert_eq!("approve", reply["action"], "{reply}");
+
+        // Safe terminal command -> pass.
+        let ev = json!({
+            "event_name": "PreToolUse",
+            "tool_name": "terminal",
+            "tool_input": {"command": "echo hi"},
+            "cwd": cwd,
+            "session_id": "s-hermes",
+        });
+        assert_eq!(json!({}), Host::Hermes.run(ev.to_string().as_bytes(), &amb));
+
+        // Non-PreToolUse passes.
+        let ev = json!({
+            "event_name": "PostToolUse",
+            "tool_name": "read_file",
+            "tool_input": {"path": ".env"},
+            "cwd": cwd,
+            "session_id": "s-hermes",
+        });
+        assert_eq!(json!({}), Host::Hermes.run(ev.to_string().as_bytes(), &amb));
+
+        // Malformed payload and panic fallback -> fail-closed approve.
+        let malformed = Host::Hermes.run(b"{", &amb);
+        assert_eq!("approve", malformed["action"], "{malformed}");
+        let panic_reply = Host::Hermes.panic_fallback();
+        assert_eq!("approve", panic_reply["action"], "{panic_reply}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

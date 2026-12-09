@@ -1,7 +1,7 @@
 //! Native `PreToolUse` safety, reread advisory, and command-rewrite guards (ADR-0010, ADR-0012, ADR-0014, ADR-0016).
 //!
 //! Answers `prometheus-kit hook <host>`:
-//! - Secret-path guard on structured file tools across all nine hosts.
+//! - Secret-path guard on structured file tools across all ten hosts.
 //! - Non-blocking whole-file reread advisory and single-shot structured-file
 //!   `Use-time hint` only on hosts whose `PreToolUse` context reaches the model (`claude`, `muse`).
 //! - Deterministic Tier-1 shell auto-rewrite and Grok Tier-2 `Guided deny-once` (coexisting with RTK).
@@ -698,7 +698,7 @@ pub(crate) fn file_reads(host: HookHost) -> Option<&'static [&'static str]> {
             "list_dir",
             "search",
         ]),
-        HookHost::Opencode => None,
+        HookHost::Opencode | HookHost::Hermes => None,
     }
 }
 
@@ -1540,6 +1540,74 @@ pub(crate) fn opencode_deny_reply(reason: &str) -> Value {
     json!({"decision": "deny", "reason": format!("Prometheus: {reason}.")})
 }
 
+pub(crate) fn hermes_approve_reply(reason: &str) -> Value {
+    json!({
+        "action": "approve",
+        "rule_key": "prometheus:secret-path",
+        "message": format!("Prometheus: {reason}."),
+    })
+}
+
+pub(crate) fn hermes_secret_denial(
+    event: &Value,
+    root: Option<&Path>,
+    ambient: &AmbientFacts,
+) -> String {
+    let (reason, saw_path_arg) = scan_secret_path_keys(event, "", root, ambient);
+    if !reason.is_empty() {
+        return reason;
+    }
+    for key in ["tool_input", "input"] {
+        if let Some(inp) = get(event, key).and_then(Value::as_object) {
+            if let Some(command) = inp.get("command").and_then(Value::as_str) {
+                for token in split_command(command) {
+                    let reason = command_token_denied(&token);
+                    if !reason.is_empty() {
+                        return reason;
+                    }
+                }
+            }
+            if let Some(workdir) = inp
+                .get("workdir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let norm = normalize_secret_candidate(workdir);
+                let raw_reason = command_token_denied(&norm);
+                if !raw_reason.is_empty() {
+                    return raw_reason;
+                }
+                match resolve_candidate_against_root(&norm, root, ambient) {
+                    Some(Err(())) => return SYMLINK_BLOCK_REASON.to_string(),
+                    Some(Ok(resolved)) => {
+                        let reason = secret_path_denied(&resolved.to_string_lossy());
+                        if !reason.is_empty() {
+                            return reason;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    if !saw_path_arg {
+        let tool = casefold(tool_name(event));
+        if matches!(
+            tool.as_str(),
+            "read_file" | "write_file" | "patch" | "search_files"
+        ) {
+            if let Some(base) = root {
+                let reason = secret_path_denied(&base.to_string_lossy());
+                if !reason.is_empty() {
+                    return reason;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 pub(crate) fn opencode_secret_denial(event: &Value, root: Option<&Path>, ambient: &AmbientFacts) -> String {
     let (reason, saw_path_arg) = scan_secret_path_keys(event, "", root, ambient);
     if !reason.is_empty() {
@@ -1645,11 +1713,11 @@ mod tests {
 
 
     #[test]
-    fn same_event_twice_with_same_ambient_facts_gives_byte_identical_reply_for_all_nine_hosts() {
+    fn same_event_twice_with_same_ambient_facts_gives_byte_identical_reply_for_all_ten_hosts() {
         let amb = base_amb();
         let tmp = TempDir::new("twice");
         let cwd = tmp.0.to_string_lossy().into_owned();
-        let events: [(&str, Value); 9] = [
+        let events: [(&str, Value); 10] = [
             ("claude", json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": ".env"}, "cwd": cwd, "session_id": "s-twice"})),
             ("muse", json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": ".env"}, "cwd": cwd, "session_id": "s-twice"})),
             ("droid", json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": ".env"}, "cwd": cwd, "session_id": "s-twice"})),
@@ -1659,6 +1727,7 @@ mod tests {
             ("opencode", json!({"event_name": "pretooluse", "tool_name": "read", "tool_input": {"path": ".env"}, "cwd": cwd, "session_id": "s-twice"})),
             ("antigravity", json!({"hookEventName": "PreToolUse", "conversationId": "s-twice", "workspacePaths": [cwd], "toolCall": {"name": "view_file", "args": {"AbsolutePath": ".env"}}})),
             ("grok", json!({"hookEventName": "PreToolUse", "sessionId": "s-twice", "workspaceRoot": cwd, "toolName": "read_file", "toolInput": {"file_path": ".env"}})),
+            ("hermes", json!({"event_name": "PreToolUse", "session_id": "s-twice", "cwd": cwd, "tool_name": "read_file", "tool_input": {"path": ".env"}})),
         ];
         for (host, ev) in events {
             let bytes = ev.to_string().into_bytes();

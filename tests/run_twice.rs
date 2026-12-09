@@ -230,12 +230,12 @@ fn compact_spillover_runs_twice_byte_identical() {
 }
 
 #[test]
-fn hook_runs_twice_byte_identical_for_each_of_the_nine_hosts_through_the_binary() {
+fn hook_runs_twice_byte_identical_for_each_of_the_ten_hosts_through_the_binary() {
     let tmp = TempDir::new("hook");
     let home = tmp.0.join("home");
     fs::create_dir_all(&home).unwrap();
     let cwd = tmp.0.to_string_lossy().replace('\\', "\\\\");
-    let events: [(&str, String); 9] = [
+    let events: [(&str, String); 10] = [
         (
             "claude",
             format!(
@@ -288,6 +288,12 @@ fn hook_runs_twice_byte_identical_for_each_of_the_nine_hosts_through_the_binary(
             "grok",
             format!(
                 r#"{{"hookEventName":"PreToolUse","sessionId":"s-twice","workspaceRoot":"{cwd}","toolName":"read_file","toolInput":{{"file_path":".env"}}}}"#
+            ),
+        ),
+        (
+            "hermes",
+            format!(
+                r#"{{"event_name":"PreToolUse","session_id":"s-twice","cwd":"{cwd}","tool_name":"read_file","tool_input":{{"path":".env"}}}}"#
             ),
         ),
     ];
