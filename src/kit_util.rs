@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub fn approx_tokens(s: &str) -> usize {
-    s.len() / 4
+    crate::budget::tokens_for_bytes(s.len())
 }
 
 /// Strip ANSI CSI/OSC escape sequences and resolve `\r` progress overwrites cleanly.
@@ -161,6 +161,18 @@ pub fn is_noise_path(rel_path: &str) -> bool {
             || s.ends_with(".pb.go")
             || s.ends_with(".pb.rs")
     )
+}
+
+/// Noise test for a path relative to `root`. When the root itself is `src`,
+/// its leading `bin/` component is the source-binary directory, not a .NET
+/// build-output directory; reconstruct the missing `src/` component for that
+/// one case. The root should be canonicalized once by the caller, not per file.
+pub(crate) fn is_noise_under(root: &Path, rel: &str) -> bool {
+    if rel.starts_with("bin/") && root.file_name().is_some_and(|name| name == "src") {
+        is_noise_path(&format!("src/{rel}"))
+    } else {
+        is_noise_path(rel)
+    }
 }
 
 /// Clip `line` to at most `max_chars` centered around `[match_byte_start..match_byte_end]`.
@@ -452,6 +464,9 @@ mod tests {
         assert!(is_noise_path("App/bin/Release/App.dll"));
         assert!(!is_noise_path("core/src/bin/prometheus-kit.rs"));
         assert!(!is_noise_path("build/deployment/targets.json"));
+        let src_root = Path::new("/tmp/work/src");
+        assert!(!is_noise_under(src_root, "bin/prometheus-kit.rs"));
+        assert!(is_noise_under(Path::new("/tmp/work/src/App"), "bin/Release/App.dll"));
     }
 
     #[test]

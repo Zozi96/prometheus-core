@@ -1033,7 +1033,11 @@ fn rewrite_file_dump(cmd0: &str, tokens: &[ShellToken], kit_bin: &str) -> Option
         _ => args,
     };
     let slice_for = |spec: String| -> Option<String> {
-        Some(format!("{kit_bin} slice {}", try_shell_quote(&spec)?))
+        let no_numbers = if cmd0 == "nl" { "" } else { " --no-line-numbers" };
+        Some(format!(
+            "{kit_bin} slice {}{no_numbers}",
+            try_shell_quote(&spec)?
+        ))
     };
     match cmd0 {
         "cat" | "nl" => {
@@ -1463,7 +1467,10 @@ pub fn rewrite_command_str(
                     return None;
                 }
                 let spec = format!("{}:{start}-{end}", tokens[3].value);
-                Some(format!("{kit_bin} slice {}", try_shell_quote(&spec)?))
+                Some(format!(
+                    "{kit_bin} slice {} --no-line-numbers",
+                    try_shell_quote(&spec)?
+                ))
             }
             "git" if !rtk_active => rewrite_git(&tokens, kit_bin, cd_prefix, event_cwd),
             // With `rtk` active, only the forms its history leaves raw are
@@ -1646,7 +1653,7 @@ mod tests {
             );
             assert_eq!(
                 Some(format!(
-                    "{KIT} slice {}",
+                    "{KIT} slice {} --no-line-numbers",
                     try_shell_quote("src/a b.py:10-40").unwrap()
                 )),
                 rewrite_command_str("sed -n '10,40p' 'src/a b.py'", KIT, rtk, None)
@@ -1660,32 +1667,32 @@ mod tests {
         let q = |s: &str| try_shell_quote(s).unwrap();
         for rtk in [false, true] {
             assert_eq!(
-                Some(format!("{KIT} slice {}", q("src/a.py:1-20"))),
+                Some(format!("{KIT} slice {} --no-line-numbers", q("src/a.py:1-20"))),
                 rewrite_command_str("head -n 20 src/a.py", KIT, rtk, None),
                 "rtk={rtk}"
             );
             assert_eq!(
-                Some(format!("{KIT} slice {}", q("src/a.py:1-5"))),
+                Some(format!("{KIT} slice {} --no-line-numbers", q("src/a.py:1-5"))),
                 rewrite_command_str("head -5 src/a.py", KIT, rtk, None),
                 "rtk={rtk}"
             );
             assert_eq!(
-                Some(format!("{KIT} slice {}", q("src/a.py:1-10"))),
+                Some(format!("{KIT} slice {} --no-line-numbers", q("src/a.py:1-10"))),
                 rewrite_command_str("head src/a.py", KIT, rtk, None),
                 "rtk={rtk}"
             );
             assert_eq!(
-                Some(format!("{KIT} slice {}", q("src/a.py:-20"))),
+                Some(format!("{KIT} slice {} --no-line-numbers", q("src/a.py:-20"))),
                 rewrite_command_str("tail -n 20 src/a.py", KIT, rtk, None),
                 "rtk={rtk}"
             );
             assert_eq!(
-                Some(format!("{KIT} slice {}", q("src/a.py:50-"))),
+                Some(format!("{KIT} slice {} --no-line-numbers", q("src/a.py:50-"))),
                 rewrite_command_str("tail -n +50 src/a.py", KIT, rtk, None),
                 "rtk={rtk}"
             );
             assert_eq!(
-                Some(format!("{KIT} slice {}", q("src/a.py:1-"))),
+                Some(format!("{KIT} slice {} --no-line-numbers", q("src/a.py:1-"))),
                 rewrite_command_str("cat src/a.py", KIT, rtk, None),
                 "rtk={rtk}"
             );
@@ -1726,7 +1733,7 @@ mod tests {
             // A `cd` prefix is preserved, as with the other rewrites.
             assert_eq!(
                 Some(format!(
-                    "cd '/my repo' && {KIT} slice {}",
+                    "cd '/my repo' && {KIT} slice {} --no-line-numbers",
                     q("src/a.py:1-")
                 )),
                 rewrite_command_str("cd '/my repo' && cat src/a.py", KIT, rtk, None),

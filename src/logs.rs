@@ -168,7 +168,7 @@ fn take_digits(text: &str) -> Option<(i128, &str)> {
 // ---------------------------------------------------------------------------
 // Failing lines (raw text, first 50).
 
-fn is_failing_line(line: &str) -> bool {
+pub(crate) fn is_failing_line(line: &str) -> bool {
     if line.starts_with("FAIL:") || line.starts_with("ERROR:") || line.starts_with("failures:") {
         return true;
     }
@@ -518,6 +518,12 @@ fn cargo_counts(line: &str) -> Option<Counts> {
         skipped: ignored,
         total: passed + failed + ignored,
     })
+}
+
+/// True when the line is the exact cargo/pytest count-summary shape whose
+/// information `parse_log` has already captured in structured counts.
+pub(crate) fn is_count_summary_line(line: &str) -> bool {
+    cargo_counts(line).is_some() || pytest_group(line).is_some()
 }
 
 // ---------------------------------------------------------------------------

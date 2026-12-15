@@ -1,7 +1,7 @@
 //! Deterministic repository map with line counts and optional top-level symbols (`prometheus-kit map`).
 
 use crate::budget::{self, KeepPolicy};
-use crate::kit_util::is_noise_path;
+use crate::kit_util::is_noise_under;
 use crate::outline::{outline_source, Lang, OutlineOptions};
 use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
@@ -281,6 +281,10 @@ pub fn execute_map(opts: &MapOptions) -> Result<MapResult, MapError> {
         wb.overrides(overrides);
     }
 
+    let canonical_root = opts
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| opts.root.clone());
     let mut root_node = TempDirNode::new();
     for entry in wb.build().flatten() {
         let path = entry.path();
@@ -294,7 +298,7 @@ pub fn execute_map(opts: &MapOptions) -> Result<MapResult, MapError> {
         if rel_str.is_empty() {
             continue;
         }
-        if !opts.include_noise && is_noise_path(&rel_str) {
+        if !opts.include_noise && is_noise_under(&canonical_root, &rel_str) {
             continue;
         }
         if let Some(wanted) = opts.lang_type {
@@ -821,4 +825,31 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn src_bin_is_mapped_when_root_is_src_or_parent() {
+        let tmp = Tmp::new("src_bin_noise");
+        tmp.write("src/bin/tool.rs", b"fn main() {}\n");
+        for root in [tmp.0.join("src"), tmp.0.clone()] {
+            let res = execute_map(&MapOptions {
+                root: root.clone(),
+                ..MapOptions::default()
+            })
+            .unwrap();
+            let text = render_map_text(&res, 0);
+            assert!(text.contains("tool.rs"), "{text}");
+
+            let exhaustive = execute_map(&MapOptions {
+                root,
+                hidden: true,
+                no_ignore: true,
+                include_noise: true,
+                globs: vec!["*.rs".to_owned()],
+                ..MapOptions::default()
+            })
+            .unwrap();
+            let exhaustive_text = render_map_text(&exhaustive, 0);
+            assert!(exhaustive_text.contains("tool.rs"), "{exhaustive_text}");
+        }
+    }
+
 }

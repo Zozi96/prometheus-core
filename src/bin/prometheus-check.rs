@@ -24,10 +24,13 @@
 //! the OS temp dir so every session and agent host on this machine
 //! serializes on the same slot.
 
+use prometheus_core::budget::{self, KeepPolicy};
 use prometheus_core::check::{
     git_text, host_slot_dir, is_full_command, load_config, parse_timeout, private_store_dir,
     timeout_from_env, MAX_TIMEOUT_SECS,
 };
+use prometheus_core::compact::DEFAULT_COMPACT_MAX_TOKENS;
+use prometheus_core::kit_util::clip_end;
 use prometheus_core::selection::{select, NoChecksOwed, SelectionOutcome};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -119,6 +122,26 @@ fn default_store(root: &Path, base: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// Bound one evidence body without touching the status, counts, log path,
+/// validation notices, or receipt logic printed outside it. Lines are clipped
+/// individually first; the whole body then follows the evidence Keep policy.
+fn bounded_evidence(lines: &[String], policy: KeepPolicy) -> String {
+    let clipped: Vec<String> = lines
+        .iter()
+        .map(|line| clip_end(line, 500).0)
+        .collect();
+    let mut body = clipped.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    budget::finish_text(
+        body,
+        DEFAULT_COMPACT_MAX_TOKENS,
+        policy,
+        "... (truncated; see full log)",
+    )
+}
+
 /// Print a Check run outcome and give the process exit code: the one
 /// place the binary prints from an outcome and the one place it turns
 /// one into an exit code (ticket #98). Wording and codes are the
@@ -195,14 +218,10 @@ fn print_outcome(outcome: &prometheus_core::check_run::CheckOutcome) -> i32 {
                         "passed {} failed {} skipped {} total {} exit {}",
                         counts.passed, counts.failed, counts.skipped, counts.total, run.exit_code
                     );
-                    for line in &run.parsed.failing_lines {
-                        println!("{line}");
-                    }
+                    print!("{}", bounded_evidence(&run.parsed.failing_lines, KeepPolicy::Head));
                 }
                 None => {
-                    for line in &run.log_tail {
-                        println!("{line}");
-                    }
+                    print!("{}", bounded_evidence(&run.log_tail, KeepPolicy::Tail));
                     println!("exit {}", run.exit_code);
                     println!("no test summary was found; this run is not behavioral evidence");
                 }
@@ -380,4 +399,37 @@ fn main() {
         // not keep or reuse a Green receipt under the newer tree.
         Some(before),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_evidence_leaves_small_input_unchanged() {
+        let lines = vec!["one".to_owned(), "two".to_owned()];
+        assert_eq!(bounded_evidence(&lines, KeepPolicy::Head), "one\ntwo\n");
+        assert_eq!(bounded_evidence(&lines, KeepPolicy::Tail), "one\ntwo\n");
+    }
+
+    #[test]
+    fn bounded_evidence_clips_unicode_lines_safely_and_marks_overall_cut() {
+        let long = format!("{}é", "á".repeat(700));
+        let lines = vec![long];
+        let out = bounded_evidence(&lines, KeepPolicy::Head);
+        assert!(out.contains("... (+"), "{out}");
+        assert!(out.chars().count() <= 501, "chars={} {out}", out.chars().count());
+        assert!(out.len() <= DEFAULT_COMPACT_MAX_TOKENS * 4, "bytes={} {out}", out.len());
+
+        let many: Vec<String> = (0..500)
+            .map(|i| format!("failure line {i} {}", "x".repeat(30)))
+            .collect();
+        let head = bounded_evidence(&many, KeepPolicy::Head);
+        assert!(head.contains("failure line 0"), "{head}");
+        assert!(head.contains("... (truncated; see full log)"), "{head}");
+        assert!(!head.contains("failure line 499"), "{head}");
+        let tail = bounded_evidence(&many, KeepPolicy::Tail);
+        assert!(tail.contains("failure line 499"), "{tail}");
+        assert!(tail.contains("... (truncated; see full log)"), "{tail}");
+    }
 }

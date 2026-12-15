@@ -968,9 +968,19 @@ fn render_slice_text_inner(result: &SliceResult, opts: &SliceOptions) -> String 
             out.push_str(&format!("{}:{range} {text}\n", block.path));
             continue;
         }
-        match &block.label {
-            Some(lbl) => out.push_str(&format!("=== {}:{range} ({lbl}) ===\n", block.path)),
-            None => out.push_str(&format!("=== {}:{range} ===\n", block.path)),
+        let bare_single_slice = !opts.line_numbers
+            && result.slices.len() == 1
+            && !result.truncated
+            && result.errors.is_empty()
+            && result.warnings.is_empty()
+            && block.label.is_none()
+            && !opts.signatures_only
+            && !block.lines.iter().any(|line| line.truncated);
+        if !bare_single_slice {
+            match &block.label {
+                Some(lbl) => out.push_str(&format!("=== {}:{range} ({lbl}) ===\n", block.path)),
+                None => out.push_str(&format!("=== {}:{range} ===\n", block.path)),
+            }
         }
         for line in &block.lines {
             if opts.line_numbers {
@@ -1569,4 +1579,22 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
+    #[test]
+    fn no_line_numbers_single_clean_slice_omits_header() {
+        let p = temp_file("bare.txt", b"alpha\nbeta\n");
+        let spec = parse_spec(&format!("{}:1-2", p.display())).unwrap();
+        let opts = SliceOptions {
+            line_numbers: false,
+            max_tokens: 0,
+            ..SliceOptions::default()
+        };
+        let res = execute_slices(std::slice::from_ref(&spec), &opts).unwrap();
+        assert_eq!(render_slice_text(&res, &opts), "alpha\nbeta\n");
+
+        let numbered = execute_slices(&[spec], &SliceOptions::default()).unwrap();
+        let numbered_out = render_slice_text(&numbered, &SliceOptions::default());
+        assert!(numbered_out.contains("=== "), "{numbered_out}");
+        assert!(numbered_out.contains("L1: alpha"), "{numbered_out}");
+    }
+
 }

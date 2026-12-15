@@ -72,6 +72,36 @@ fn help_and_version_exit_zero() {
 }
 
 #[test]
+fn argument_errors_are_bounded_and_help_stays_full() {
+    let unknown = run_kit(&["search", "--definitely-unknown", "needle"], None);
+    assert_eq!(unknown.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&unknown.stderr);
+    assert!(err.contains("unknown option `--definitely-unknown`"), "{err}");
+    assert!(err.contains("see prometheus-kit search --help"), "{err}");
+    assert!(err.len() < 240, "error is bounded: {} bytes", err.len());
+
+    let missing = run_kit(&["slice", "--max-tokens"], None);
+    assert_eq!(missing.status.code(), Some(2));
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(missing_err.contains("missing value for --max-tokens"), "{missing_err}");
+    assert!(missing_err.contains("see prometheus-kit slice --help"), "{missing_err}");
+    assert!(missing_err.len() < 240, "error is bounded: {} bytes", missing_err.len());
+
+    let bad_main = run_kit(&["wat"], None);
+    assert_eq!(bad_main.status.code(), Some(2));
+    let main_err = String::from_utf8_lossy(&bad_main.stderr);
+    assert!(main_err.contains("unknown command `wat`"), "{main_err}");
+    assert!(main_err.contains("see prometheus-kit --help"), "{main_err}");
+    assert!(main_err.len() < 240, "error is bounded: {} bytes", main_err.len());
+
+    let help = run_kit(&["search", "--help"], None);
+    assert_eq!(help.status.code(), Some(0));
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(help_txt.contains("--max-per-file"), "{help_txt}");
+    assert!(help_txt.len() > err.len(), "full help must not be compacted");
+}
+
+#[test]
 fn outline_supports_all_formats_filters_and_json_budget() {
     let tmp = TempDir::new("outline_all");
     let cs = tmp.write(
@@ -236,13 +266,82 @@ fn slice_end_to_end_across_code_structured_and_batch() {
     let sig_txt = String::from_utf8_lossy(&sig_out.stdout);
     assert!(sig_txt.contains("L5-L7 pub fn get(&self) -> i32"));
 
-    // Multi-range batching + context + --no-line-numbers
+    // Multi-range batching + context + --no-line-numbers: ranges that
+    // merge into one clean slice render as raw adaptive text.
     let range_spec = format!("{}:1,3-4", rs.display());
     let r_out = run_kit(&["slice", "-C", "1", "--no-line-numbers", &range_spec], None);
     assert_eq!(r_out.status.code(), Some(0));
     let r_txt = String::from_utf8_lossy(&r_out.stdout);
-    assert!(r_txt.contains("L1-L5 ==="));
+    assert!(!r_txt.contains("=== "), "{r_txt}");
     assert!(!r_txt.contains("L1: "));
+    assert!(r_txt.contains("pub struct Bag {"), "{r_txt}");
+}
+
+#[test]
+fn compact_stdin_short_inputs_never_expand_and_preserve_exact_small_text() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let compact = |bytes: &[u8], extra: &[&str]| {
+        let mut args = vec!["compact", "--no-spillover"];
+        args.extend(extra.iter().copied());
+        let mut child = Command::new(bin())
+            .args(args)
+            .env("PROMETHEUS_KIT_NO_METRICS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    for raw in [
+        b"".as_slice(),
+        b"ok".as_slice(),
+        b"1 passed in 0.05s\n".as_slice(),
+        b"Ran 3 tests in 0.01s\n\nOK\n".as_slice(),
+    ] {
+        let out = compact(raw, &[]);
+        assert_eq!(out.status.code(), Some(0), "raw={raw:?}");
+        assert!(
+            out.stdout.len() <= raw.len(),
+            "raw={raw:?} stdout={:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    assert_eq!(compact(b"", &[]).stdout.len(), 0);
+    assert_eq!(compact(b"ok", &[]).stdout, b"ok");
+
+    for n in ["0", "10", "500"] {
+        for raw in [
+            b"ok".as_slice(),
+            b"1 passed, 1 skipped in 0.04s\n".as_slice(),
+        ] {
+            let out = compact(raw, &["--max-tokens", n]);
+            assert_eq!(out.status.code(), Some(0), "raw={raw:?} budget={n}");
+            assert_eq!(out.stdout, raw, "budget={n}");
+        }
+    }
+
+    let failure = "FAILED tests/test_cart.py::test_price - AssertionError: 120 != 100\n";
+    for repeats in [1usize, 5] {
+        let raw = format!("{}{}", failure.repeat(repeats), "1 failed in 0.03s\n");
+        let out = compact(raw.as_bytes(), &[]);
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.stdout.len() <= raw.len(),
+            "repeats={repeats} stdout={stdout:?}"
+        );
+        assert_eq!(stdout.matches("AssertionError: 120 != 100").count(), 1, "{stdout}");
+        assert!(!stdout.contains("fail: FAILED"), "{stdout}");
+    }
+
+    let json = compact(b"1 passed in 0.05s\n", &["--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(parsed["test_counts"]["passed"], 1);
 }
 
 #[test]
@@ -1367,17 +1466,21 @@ fn metrics_search_files_only_charges_capped_files() {
     }
     let root = dir.to_str().unwrap();
 
-    // Uncapped: all five paths shown, emitted exceeds raw -> nothing reduced,
-    // so no row is recorded at all.
+    // Uncapped: all five paths shown. The listing is an expansion rather
+    // than a reduction, but size-changing output is telemetry too: the row
+    // records the actual raw charge and wire bytes.
     let full = home
         .command(&["search", "--files-only", "--max-files", "0", "NEEDLE", root])
         .output()
         .unwrap();
     assert_eq!(full.status.code(), Some(0));
-    assert!(
-        !home.metrics_file().exists(),
-        "unclipped files-only listing must not record"
-    );
+    let expected_uncapped_raw: usize = (0..5)
+        .map(|i| dir.join(format!("f{i}.txt")).to_string_lossy().len() + 1)
+        .sum();
+    let rows = home.rows();
+    assert_eq!(rows.len(), 1, "rows: {rows:?}");
+    assert_eq!(rows[0]["raw_bytes"].as_u64().unwrap() as usize, expected_uncapped_raw);
+    assert_eq!(rows[0]["emitted_bytes"].as_u64().unwrap() as usize, full.stdout.len());
 
     // Capped: only one path is shown, but raw_bytes must still charge the
     // display path of every matching file, including the four omitted ones.
@@ -1394,8 +1497,8 @@ fn metrics_search_files_only_charges_capped_files() {
         .sum();
 
     let rows = home.rows();
-    assert_eq!(rows.len(), 1, "rows: {rows:?}");
-    let row = &rows[0];
+    assert_eq!(rows.len(), 2, "rows: {rows:?}");
+    let row = &rows[1];
     assert_eq!(row["rule_id"].as_str(), Some("search"), "row: {row}");
     assert_metric_row_keys(row);
     assert_eq!(
@@ -1409,7 +1512,24 @@ fn metrics_search_files_only_charges_capped_files() {
 }
 
 #[test]
-fn metrics_diff_stat_on_clean_tree_records_nothing() {
+fn metrics_search_no_match_records_expansion() {
+    let home = MetricsHome::new("search_no_match_metrics");
+    fs::write(home.repo.join("a.txt"), "nothing here\n").unwrap();
+    let out = home
+        .command(&["search", "NEEDLE", home.repo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("0 matches"));
+    let rows = home.rows();
+    assert_eq!(rows.len(), 1, "rows: {rows:?}");
+    assert_eq!(rows[0]["rule_id"].as_str(), Some("search"));
+    assert_eq!(rows[0]["raw_bytes"].as_u64().unwrap(), 0);
+    assert_eq!(rows[0]["emitted_bytes"].as_u64().unwrap() as usize, out.stdout.len());
+}
+
+#[test]
+fn metrics_diff_stat_on_clean_tree_records_expansion_and_honors_opt_out() {
     let home = MetricsHome::new("diff_stat_clean");
     let git = |args: &[&str]| {
         let st = Command::new("git")
@@ -1427,16 +1547,26 @@ fn metrics_diff_stat_on_clean_tree_records_nothing() {
     git(&["add", "-A"]);
     git(&["commit", "-m", "init"]);
 
-    // --stat on an empty diff filters nothing: no reduction, no row.
+    // --stat on an empty diff filters nothing, but the empty raw input and
+    // nonempty wire rendering differ, so telemetry records the expansion.
     let out = home
         .command(&["diff", "--stat", "--root", home.repo.to_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert!(
-        !home.metrics_file().exists(),
-        "unclipped empty diff must not create the metrics store"
-    );
+    let rows = home.rows();
+    assert_eq!(rows.len(), 1, "rows: {rows:?}");
+    assert_eq!(rows[0]["raw_bytes"].as_u64().unwrap(), 0);
+    assert_eq!(rows[0]["emitted_bytes"].as_u64().unwrap() as usize, out.stdout.len());
+
+    // The explicit metrics opt-out still suppresses even expansion rows.
+    let opted = home
+        .command(&["diff", "--stat", "--root", home.repo.to_str().unwrap()])
+        .env("PROMETHEUS_KIT_NO_METRICS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(opted.status.code(), Some(0));
+    assert_eq!(home.rows().len(), 1, "opt-out must not append rows");
 }
 
 #[test]

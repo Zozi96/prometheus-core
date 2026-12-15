@@ -177,7 +177,7 @@ options:
 
 fn emit_output(rendered: &str) {
     print!("{rendered}");
-    if !rendered.ends_with('\n') {
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
         println!();
     }
     let _ = std::io::stdout().flush();
@@ -186,23 +186,34 @@ fn emit_output(rendered: &str) {
 /// Wire bytes a rendered string occupies on stdout: content plus the newline
 /// `emit_output` appends when missing.
 fn wire_len(s: &str) -> usize {
-    s.len() + usize::from(!s.ends_with('\n'))
+    s.len() + usize::from(!s.is_empty() && !s.ends_with('\n'))
 }
 
 /// Emit exactly `rendered`, then record a metrics row when the run reduced or
-/// clipped its input (`clipped`) or the raw input exceeded the wire output.
+/// clipped its input (`clipped`) or the raw input size differed from the wire output.
 /// Metrics failures are silent and never alter the reply.
 fn emit_measured(rule: Rule, raw: usize, clipped: bool, rendered: &str) {
     emit_output(rendered);
-    if clipped || raw > wire_len(rendered) {
+    if clipped || raw != wire_len(rendered) {
         metrics::record(metrics::command_host(), rule, raw, wire_len(rendered));
+    }
+}
+
+/// Compact text renderings already terminate their generated lines; when a
+/// short input is passed through byte-for-byte, appending a newline would no
+/// longer be a passthrough. Measure the exact bytes written here.
+fn emit_measured_exact(rule: Rule, raw: usize, clipped: bool, rendered: &str) {
+    print!("{rendered}");
+    let _ = std::io::stdout().flush();
+    if clipped || raw != rendered.len() {
+        metrics::record(metrics::command_host(), rule, raw, rendered.len());
     }
 }
 
 /// Detect a render-stage budget cut by comparing `rendered` with an
 /// unbudgeted in-memory re-render. The closure runs only when metrics are
-/// enabled, a nonzero budget applied, and the raw input was not already
-/// larger than the emission (that case records via `raw > wire_len`), so
+/// enabled, a nonzero budget applied, and the raw input was not
+/// already size-different from the emission (that case records directly), so
 /// disabled or already-reduced runs pay nothing.
 fn render_was_clipped(
     rendered: &str,
@@ -212,8 +223,31 @@ fn render_was_clipped(
 ) -> bool {
     metrics::enabled()
         && max_tokens != 0
-        && raw_bytes <= wire_len(rendered)
+        && raw_bytes == wire_len(rendered)
         && full() != rendered
+}
+
+/// Bounded usage suffix for argument errors: the command's first usage line
+/// plus a pointer to the full help, which `--help` still prints unchanged.
+fn usage_target(usage: &str) -> String {
+    let first = usage.lines().next().unwrap_or(usage);
+    let mut words = first.split_whitespace();
+    let _usage = words.next();
+    let _bin = words.next();
+    words
+        .next()
+        .filter(|word| !word.starts_with('<'))
+        .map(|cmd| format!("prometheus-kit {cmd} --help"))
+        .unwrap_or_else(|| "prometheus-kit --help".to_owned())
+}
+
+fn usage_hint(usage: &str) -> String {
+    format!("see {}", usage_target(usage))
+}
+
+fn usage_line_hint(usage: &str) -> String {
+    let first = usage.lines().next().unwrap_or(usage);
+    format!("{first}; see {}", usage_target(usage))
 }
 
 fn next_val(raw: &[String], index: &mut usize, flag: &str, usage: &str) -> Result<String, i32> {
@@ -221,7 +255,7 @@ fn next_val(raw: &[String], index: &mut usize, flag: &str, usage: &str) -> Resul
     match raw.get(*index) {
         Some(v) => Ok(v.clone()),
         None => {
-            eprintln!("prometheus-kit: missing value for {flag}\n{usage}");
+            eprintln!("prometheus-kit: missing value for {flag}\n{}", usage_hint(usage));
             Err(2)
         }
     }
@@ -230,7 +264,7 @@ fn next_val(raw: &[String], index: &mut usize, flag: &str, usage: &str) -> Resul
 fn next_usize(raw: &[String], index: &mut usize, flag: &str, usage: &str) -> Result<usize, i32> {
     let v = next_val(raw, index, flag, usage)?;
     v.parse::<usize>().map_err(|_| {
-        eprintln!("prometheus-kit: {flag} must be a non-negative integer, got `{v}`");
+        eprintln!("prometheus-kit: {flag} must be a non-negative integer, got `{v}`\n{}", usage_hint(usage));
         2
     })
 }
@@ -238,7 +272,7 @@ fn next_usize(raw: &[String], index: &mut usize, flag: &str, usage: &str) -> Res
 fn next_lang(raw: &[String], index: &mut usize, usage: &str) -> Result<Lang, i32> {
     let v = next_val(raw, index, "--lang", usage)?;
     Lang::from_name(&v).ok_or_else(|| {
-        eprintln!("prometheus-kit: unsupported --lang `{v}`");
+        eprintln!("prometheus-kit: unsupported --lang `{v}`\n{}", usage_hint(usage));
         2
     })
 }
@@ -289,7 +323,7 @@ fn run_outline(raw: &[String]) -> i32 {
                 "--all" => opts.include_all = true,
                 "--json" => json_mode = true,
                 _ if arg.starts_with('-') && arg != "-" => {
-                    eprintln!("prometheus-kit outline: unknown option `{arg}`\n{OUTLINE_USAGE}");
+                    eprintln!("prometheus-kit outline: unknown option `{arg}`\n{}", usage_hint(OUTLINE_USAGE));
                     return 2;
                 }
                 _ => paths.push(PathBuf::from(arg)),
@@ -301,7 +335,7 @@ fn run_outline(raw: &[String]) -> i32 {
     }
 
     if paths.is_empty() {
-        eprintln!("prometheus-kit outline: expected at least one <path>\n{OUTLINE_USAGE}");
+        eprintln!("prometheus-kit outline: expected at least one <path>\n{}", usage_line_hint(OUTLINE_USAGE));
         return 2;
     }
 
@@ -382,7 +416,7 @@ fn run_slice(raw: &[String]) -> i32 {
                 },
                 "--json" => json_mode = true,
                 _ if arg.starts_with('-') && arg != "-" => {
-                    eprintln!("prometheus-kit slice: unknown option `{arg}`\n{SLICE_USAGE}");
+                    eprintln!("prometheus-kit slice: unknown option `{arg}`\n{}", usage_hint(SLICE_USAGE));
                     return 2;
                 }
                 _ => raw_specs.push(arg.to_owned()),
@@ -394,7 +428,7 @@ fn run_slice(raw: &[String]) -> i32 {
     }
 
     if raw_specs.is_empty() {
-        eprintln!("prometheus-kit slice: expected at least one <spec>\n{SLICE_USAGE}");
+        eprintln!("prometheus-kit slice: expected at least one <spec>\n{}", usage_line_hint(SLICE_USAGE));
         return 2;
     }
 
@@ -462,7 +496,7 @@ fn run_compact(raw: &[String]) -> i32 {
             "--" => {
                 command = raw[i + 1..].to_vec();
                 if command.is_empty() {
-                    eprintln!("prometheus-kit compact: expected command after `--`\n{COMPACT_USAGE}");
+                    eprintln!("prometheus-kit compact: expected command after `--`\n{}", usage_line_hint(COMPACT_USAGE));
                     return 2;
                 }
                 break;
@@ -471,7 +505,7 @@ fn run_compact(raw: &[String]) -> i32 {
                 Ok(v) => match CompactMode::parse(&v) {
                     Some(m) => opts.mode = m,
                     None => {
-                        eprintln!("prometheus-kit compact: invalid --mode `{v}`\n{COMPACT_USAGE}");
+                        eprintln!("prometheus-kit compact: invalid --mode `{v}`\n{}", usage_hint(COMPACT_USAGE));
                         return 2;
                     }
                 },
@@ -493,13 +527,14 @@ fn run_compact(raw: &[String]) -> i32 {
             "--keep-log" => keep_log = true,
             "--json" => json_mode = true,
             _ if arg.starts_with('-') && arg != "-" => {
-                eprintln!("prometheus-kit compact: unknown option `{arg}`\n{COMPACT_USAGE}");
+                eprintln!("prometheus-kit compact: unknown option `{arg}`\n{}", usage_hint(COMPACT_USAGE));
                 return 2;
             }
             _ => {
                 if file_path.is_some() {
                     eprintln!(
-                        "prometheus-kit compact: unexpected argument `{arg}` (use `--` before commands)\n{COMPACT_USAGE}"
+                        "prometheus-kit compact: unexpected argument `{arg}` (use `--` before commands)\n{}",
+                        usage_hint(COMPACT_USAGE)
                     );
                     return 2;
                 }
@@ -510,14 +545,15 @@ fn run_compact(raw: &[String]) -> i32 {
     }
 
     if !command.is_empty() && file_path.is_some() {
-        eprintln!("prometheus-kit compact: pass either `[path]` or `-- <command...>`, not both");
+        eprintln!("prometheus-kit compact: pass either `[path]` or `-- <command...>`, not both\n{}", usage_line_hint(COMPACT_USAGE));
         return 2;
     }
 
     if keep_log {
         if command.is_empty() || opts.save_log.is_some() || !opts.allow_spillover || json_mode {
             eprintln!(
-                "prometheus-kit compact: --keep-log requires `-- <command...>` and conflicts with --save-log, --no-spillover, --json\n{COMPACT_USAGE}"
+                "prometheus-kit compact: --keep-log requires `-- <command...>` and conflicts with --save-log, --no-spillover, --json\n{}",
+                usage_hint(COMPACT_USAGE)
             );
             return 2;
         }
@@ -563,7 +599,11 @@ fn run_compact(raw: &[String]) -> i32 {
         render_compact_text(&result, opts.max_tokens)
     };
     // Every compaction counts as a reduction, including render overhead.
-    emit_measured(Rule::Compact, result.raw_bytes, true, &rendered);
+    if json_mode {
+        emit_measured(Rule::Compact, result.raw_bytes, true, &rendered);
+    } else {
+        emit_measured_exact(Rule::Compact, result.raw_bytes, true, &rendered);
+    }
     exit_code
 }
 
@@ -606,7 +646,7 @@ fn run_kept_command(command: &[String], mut opts: CompactOptions) -> i32 {
     let log_line = format!("log: {}\n", log_path.display());
     let reserved = prometheus_core::budget::tokens_for_bytes(log_line.len());
     if opts.max_tokens != 0 && opts.max_tokens <= reserved {
-        emit_measured(Rule::Compact, raw.len(), true, &log_line);
+        emit_measured_exact(Rule::Compact, raw.len(), true, &log_line);
         return code;
     }
     opts.max_tokens = opts.max_tokens.saturating_sub(reserved);
@@ -615,7 +655,7 @@ fn run_kept_command(command: &[String], mut opts: CompactOptions) -> i32 {
     result.raw_bytes = raw.len();
     let summary = render_compact_text(&result, opts.max_tokens);
     let rendered = format!("{log_line}{summary}");
-    emit_measured(Rule::Compact, raw.len(), true, &rendered);
+    emit_measured_exact(Rule::Compact, raw.len(), true, &rendered);
     code
 }
 
@@ -667,7 +707,7 @@ fn run_search(raw: &[String]) -> i32 {
                     Ok(v) => match Lang::from_name(&v) {
                         Some(l) => opts.lang_type = Some(l),
                         None => {
-                            eprintln!("prometheus-kit search: unsupported --type `{v}`");
+                            eprintln!("prometheus-kit search: unsupported --type `{v}`\n{}", usage_hint(SEARCH_USAGE));
                             return 2;
                         }
                     },
@@ -698,7 +738,7 @@ fn run_search(raw: &[String]) -> i32 {
                 "--no-ignore" => opts.no_ignore = true,
                 "--json" => json_mode = true,
                 _ if arg.starts_with('-') && arg != "-" => {
-                    eprintln!("prometheus-kit search: unknown option `{arg}`\n{SEARCH_USAGE}");
+                    eprintln!("prometheus-kit search: unknown option `{arg}`\n{}", usage_hint(SEARCH_USAGE));
                     return 2;
                 }
                 _ => positionals.push(arg.to_owned()),
@@ -710,7 +750,7 @@ fn run_search(raw: &[String]) -> i32 {
     }
 
     if positionals.is_empty() {
-        eprintln!("prometheus-kit search: expected <pattern>\n{SEARCH_USAGE}");
+        eprintln!("prometheus-kit search: expected <pattern>\n{}", usage_line_hint(SEARCH_USAGE));
         return 2;
     }
     opts.pattern = positionals.remove(0);
@@ -817,7 +857,7 @@ fn run_diff(raw: &[String]) -> i32 {
                 "--include-noise" => opts.include_noise = true,
                 "--json" => json_mode = true,
                 _ if arg.starts_with('-') && arg != "-" => {
-                    eprintln!("prometheus-kit diff: unknown option `{arg}`\n{DIFF_USAGE}");
+                    eprintln!("prometheus-kit diff: unknown option `{arg}`\n{}", usage_hint(DIFF_USAGE));
                     return 2;
                 }
                 _ => opts.paths.push(PathBuf::from(arg)),
@@ -920,7 +960,7 @@ fn run_map(raw: &[String]) -> i32 {
                     Ok(v) => match Lang::from_name(&v) {
                         Some(l) => opts.lang_type = Some(l),
                         None => {
-                            eprintln!("prometheus-kit map: unsupported --type `{v}`");
+                            eprintln!("prometheus-kit map: unsupported --type `{v}`\n{}", usage_hint(MAP_USAGE));
                             return 2;
                         }
                     },
@@ -935,12 +975,12 @@ fn run_map(raw: &[String]) -> i32 {
                 "--no-ignore" => opts.no_ignore = true,
                 "--json" => json_mode = true,
                 _ if arg.starts_with('-') && arg != "-" => {
-                    eprintln!("prometheus-kit map: unknown option `{arg}`\n{MAP_USAGE}");
+                    eprintln!("prometheus-kit map: unknown option `{arg}`\n{}", usage_hint(MAP_USAGE));
                     return 2;
                 }
                 _ => {
                     if root_set {
-                        eprintln!("prometheus-kit map: expected at most one [path]\n{MAP_USAGE}");
+                        eprintln!("prometheus-kit map: expected at most one [path]\n{}", usage_hint(MAP_USAGE));
                         return 2;
                     }
                     opts.root = PathBuf::from(arg);
@@ -949,7 +989,7 @@ fn run_map(raw: &[String]) -> i32 {
             }
         } else {
             if root_set {
-                eprintln!("prometheus-kit map: expected at most one [path]\n{MAP_USAGE}");
+                eprintln!("prometheus-kit map: expected at most one [path]\n{}", usage_hint(MAP_USAGE));
                 return 2;
             }
             opts.root = PathBuf::from(arg);
@@ -1019,12 +1059,12 @@ fn run_hook_cmd(raw: &[String]) -> i32 {
                 return 0;
             }
             _ if arg.starts_with('-') => {
-                eprintln!("prometheus-kit hook: unknown option `{arg}`\n{HOOK_USAGE}");
+                eprintln!("prometheus-kit hook: unknown option `{arg}`\n{}", usage_hint(HOOK_USAGE));
                 return 2;
             }
             _ => {
                 if host.is_some() {
-                    eprintln!("prometheus-kit hook: expected exactly one <host>\n{HOOK_USAGE}");
+                    eprintln!("prometheus-kit hook: expected exactly one <host>\n{}", usage_hint(HOOK_USAGE));
                     return 2;
                 }
                 host = Some(arg.clone());
@@ -1032,11 +1072,11 @@ fn run_hook_cmd(raw: &[String]) -> i32 {
         }
     }
     let Some(host) = host else {
-        eprintln!("prometheus-kit hook: missing <host>\n{HOOK_USAGE}");
+        eprintln!("prometheus-kit hook: missing <host>\n{}", usage_line_hint(HOOK_USAGE));
         return 2;
     };
     let Some(host) = Host::parse(&host) else {
-        eprintln!("prometheus-kit hook: unsupported host `{host}`\n{HOOK_USAGE}");
+        eprintln!("prometheus-kit hook: unsupported host `{host}`\n{}", usage_hint(HOOK_USAGE));
         return 2;
     };
     let mut buf = Vec::new();
@@ -1072,12 +1112,12 @@ fn run_droid_mode_cmd(raw: &[String]) -> i32 {
                 Err(code) => return code,
             },
             _ if arg.starts_with('-') => {
-                eprintln!("prometheus-kit droid-mode: unknown option `{arg}`\n{DROID_MODE_USAGE}");
+                eprintln!("prometheus-kit droid-mode: unknown option `{arg}`\n{}", usage_hint(DROID_MODE_USAGE));
                 return 2;
             }
             _ => {
                 if mode.is_some() {
-                    eprintln!("prometheus-kit droid-mode: expected a single mode <on|off>\n{DROID_MODE_USAGE}");
+                    eprintln!("prometheus-kit droid-mode: expected a single mode <on|off>\n{}", usage_hint(DROID_MODE_USAGE));
                     return 2;
                 }
                 mode = Some(arg.to_string());
@@ -1086,11 +1126,11 @@ fn run_droid_mode_cmd(raw: &[String]) -> i32 {
         i += 1;
     }
     let Some(mode) = mode else {
-        eprintln!("{DROID_MODE_USAGE}");
+        eprintln!("{}", usage_line_hint(DROID_MODE_USAGE));
         return 2;
     };
     if !matches!(mode.as_str(), "on" | "off") {
-        eprintln!("{DROID_MODE_USAGE}");
+        eprintln!("{}", usage_line_hint(DROID_MODE_USAGE));
         return 2;
     }
     let home = match home_dir {
@@ -1125,7 +1165,7 @@ fn run_droid_mode_cmd(raw: &[String]) -> i32 {
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some(first) = raw.first().map(String::as_str) else {
-        eprintln!("{MAIN_USAGE}");
+        eprintln!("{}", usage_line_hint(MAIN_USAGE));
         std::process::exit(2);
     };
     let code = match first {
@@ -1154,11 +1194,11 @@ fn main() {
             0
         }
         "metrics" => {
-            eprintln!("{METRICS_USAGE}");
+            eprintln!("{}", usage_hint(METRICS_USAGE));
             2
         }
         other => {
-            eprintln!("prometheus-kit: unknown command `{other}`\n{MAIN_USAGE}");
+            eprintln!("prometheus-kit: unknown command `{other}`\n{}", usage_hint(MAIN_USAGE));
             2
         }
     };

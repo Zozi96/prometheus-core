@@ -1,7 +1,7 @@
 //! Budgeted, grouped, line-clipped, optionally symbol-annotated search (`prometheus-kit search`).
 
 use crate::budget::{self, KeepPolicy};
-use crate::kit_util::{clip_centered, is_noise_path};
+use crate::kit_util::{clip_centered, is_noise_under};
 use crate::outline::{flatten_items, outline_source, Lang, OutlineOptions};
 use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
@@ -189,6 +189,7 @@ fn collect_candidate_files(
     let mut candidates = Vec::new();
 
     for root in roots {
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         if root.is_file() {
             let disp = display_rel(root);
             if let Some(wanted) = opts.lang_type {
@@ -229,7 +230,7 @@ fn collect_candidate_files(
             }
             let rel = path.strip_prefix(root).unwrap_or(path);
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if !opts.include_noise && is_noise_path(&rel_str) {
+            if !opts.include_noise && is_noise_under(&canonical_root, &rel_str) {
                 continue;
             }
             if let Some(wanted) = opts.lang_type {
@@ -691,6 +692,22 @@ fn format_bounded_list(items: &[String], max_chars: usize) -> String {
 }
 
 fn format_scope_line(res: &SearchResult) -> String {
+    let default_filters = !res.filters.hidden
+        && !res.filters.no_ignore
+        && !res.filters.include_noise
+        && res.filters.globs.is_empty()
+        && res.filters.file_type.is_none();
+    let single_file_root = res.total_matches > 0
+        && res.total_files == 1
+        && res.shown_files == 1
+        && !res.truncated
+        && default_filters
+        && res.roots.len() == 1
+        && res.files.len() == 1
+        && res.roots[0] == res.files[0].path;
+    if single_file_root {
+        return format!("scope: {} examined, 1 matched", res.examined_files);
+    }
     let roots = format_bounded_list(&res.roots, 120);
     let mut line = format!(
         "scope: {} examined, {} matched, roots={}, hidden={}, no_ignore={}, include_noise={}",
@@ -711,6 +728,87 @@ fn format_scope_line(res: &SearchResult) -> String {
     line
 }
 
+fn render_file_group(fg: &SearchFileGroup, out: &mut String) {
+    let extra = fg.total_matches.saturating_sub(fg.matches.len());
+    if extra > 0 {
+        out.push_str(&format!(
+            "{} ({} matches, +{} omitted)\n",
+            fg.path, fg.total_matches, extra
+        ));
+    } else {
+        out.push_str(&format!("{} ({} matches)\n", fg.path, fg.total_matches));
+    }
+    for m in &fg.matches {
+        match &m.symbol {
+            Some(sym) => out.push_str(&format!("  L{} [{sym}]: {}\n", m.line, m.text)),
+            None => out.push_str(&format!("  L{}: {}\n", m.line, m.text)),
+        }
+    }
+}
+
+/// Render one run of fully shown files. Flattening in file order lets
+/// consecutive identical uncut hits share one copy of their text while every
+/// location stays visible. The flattened form is used only when it is
+/// byte-shorter than the ordinary per-file rendering of the same run.
+fn render_fully_shown_run(files: &[SearchFileGroup]) -> String {
+    let mut original = String::new();
+    for fg in files {
+        render_file_group(fg, &mut original);
+    }
+    if files.iter().any(|fg| fg.matches.iter().any(|m| m.clipped)) {
+        return original;
+    }
+
+    let hits: Vec<_> = files
+        .iter()
+        .flat_map(|f| f.matches.iter().map(move |m| (f.path.as_str(), m)))
+        .collect();
+    if !hits.windows(2).any(|pair| {
+        pair[0].1.text == pair[1].1.text && pair[0].1.symbol == pair[1].1.symbol
+    }) {
+        return original;
+    }
+
+    let mut candidate = String::new();
+    let mut i = 0usize;
+    while i < hits.len() {
+        let (_path, hit) = hits[i];
+        let mut end = i + 1;
+        while end < hits.len() {
+            let (_next_path, next) = hits[end];
+            if next.text != hit.text || next.symbol != hit.symbol {
+                break;
+            }
+            end += 1;
+        }
+        if end - i > 1 {
+            candidate.push_str(&format!("{} matches: {}\n", end - i, hit.text));
+            for (path, loc) in &hits[i..end] {
+                match &loc.symbol {
+                    Some(sym) => candidate.push_str(&format!("  {path}:{} [{sym}]\n", loc.line)),
+                    None => candidate.push_str(&format!("  {path}:{}\n", loc.line)),
+                }
+            }
+        } else {
+            let (path, single) = hits[i];
+            match &single.symbol {
+                Some(sym) => candidate.push_str(&format!(
+                    "{path}:{} [{sym}]: {}\n",
+                    single.line, single.text
+                )),
+                None => candidate.push_str(&format!("{path}:{}: {}\n", single.line, single.text)),
+            }
+        }
+        i = end;
+    }
+
+    if candidate.len() < original.len() {
+        candidate
+    } else {
+        original
+    }
+}
+
 fn render_search_text_inner(
     res: &SearchResult,
     opts: &SearchOptions,
@@ -727,25 +825,23 @@ fn render_search_text_inner(
         return format!("0 matches ({} examined)\n", res.examined_files);
     }
     let mut out = String::new();
-    for fg in &res.files {
-        if opts.files_only {
-            out.push_str(&format!("{} ({} matches)\n", fg.path, fg.total_matches));
-            continue;
-        }
-        let extra = fg.total_matches.saturating_sub(fg.matches.len());
-        if extra > 0 {
-            out.push_str(&format!(
-                "{} ({} matches, +{} omitted)\n",
-                fg.path, fg.total_matches, extra
-            ));
-        } else {
+    if opts.files_only {
+        for fg in &res.files {
             out.push_str(&format!("{} ({} matches)\n", fg.path, fg.total_matches));
         }
-        for m in &fg.matches {
-            match &m.symbol {
-                Some(sym) => out.push_str(&format!("  L{} [{sym}]: {}\n", m.line, m.text)),
-                None => out.push_str(&format!("  L{}: {}\n", m.line, m.text)),
+    } else {
+        let mut i = 0usize;
+        while i < res.files.len() {
+            if res.files[i].matches.len() != res.files[i].total_matches {
+                render_file_group(&res.files[i], &mut out);
+                i += 1;
+                continue;
             }
+            let start = i;
+            while i < res.files.len() && res.files[i].matches.len() == res.files[i].total_matches {
+                i += 1;
+            }
+            out.push_str(&render_fully_shown_run(&res.files[start..i]));
         }
     }
     if include_scope {
@@ -1010,6 +1106,160 @@ mod tests {
         assert!(txt.contains("omitted matches"));
         let json = render_search_json(&first, &opts);
         let _: serde_json::Value = serde_json::from_str(&json).unwrap();
+    }
+
+    #[test]
+    fn src_bin_is_searched_when_root_is_src_or_parent() {
+        let tmp = Tmp::new("src_bin_noise");
+        tmp.write("src/bin/tool.rs", b"fn needle() {}\n");
+        let src_root = tmp.0.join("src");
+        for root in [src_root, tmp.0.clone()] {
+            let opts = SearchOptions {
+                pattern: "needle".to_owned(),
+                paths: vec![root],
+                ..SearchOptions::default()
+            };
+            let res = execute_search(&opts).unwrap();
+            assert_eq!(res.total_files, 1, "{:?}", res.files);
+            assert!(res.files[0].path.ends_with("src/bin/tool.rs"));
+
+            let exhaustive = execute_search(&SearchOptions {
+                hidden: true,
+                no_ignore: true,
+                include_noise: true,
+                globs: vec!["*.rs".to_owned()],
+                ..opts
+            })
+            .unwrap();
+            assert_eq!(exhaustive.total_files, 1, "{:?}", exhaustive.files);
+        }
+    }
+
+    fn hit(line: usize, text: &str, clipped: bool) -> SearchMatch {
+        SearchMatch {
+            line,
+            symbol: None,
+            text: text.to_owned(),
+            clipped,
+        }
+    }
+
+    fn grouping_result(files: Vec<SearchFileGroup>) -> SearchResult {
+        let shown_matches = files.iter().map(|f| f.matches.len()).sum();
+        let total_matches = files.iter().map(|f| f.total_matches).sum();
+        let total_files = files.len();
+        SearchResult {
+            shown_files: files.len(),
+            shown_matches,
+            total_matches,
+            total_files,
+            examined_files: total_files,
+            omitted_matches: total_matches.saturating_sub(shown_matches),
+            omitted_files: 0,
+            truncated: total_matches != shown_matches,
+            files,
+            roots: vec![".".to_owned()],
+            omitted_roots: 0,
+            filters: SearchFilters::default(),
+            raw_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn text_groups_consecutive_identical_uncut_hits_across_and_within_files() {
+        let res = grouping_result(vec![
+            SearchFileGroup {
+                path: "a.rs".to_owned(),
+                total_matches: 2,
+                matches: vec![hit(1, "same needle", false), hit(2, "same needle", false)],
+            },
+            SearchFileGroup {
+                path: "b.rs".to_owned(),
+                total_matches: 1,
+                matches: vec![hit(3, "same needle", false)],
+            },
+        ]);
+        let out = render_search_text(&res, &budgeted_opts(0));
+        assert!(out.starts_with(
+            "3 matches: same needle\n  a.rs:1\n  a.rs:2\n  b.rs:3\n"
+        ), "{out}");
+        assert_eq!(out.matches("same needle").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn text_grouping_includes_symbols_and_leaves_json_shape_unchanged() {
+        let mut first = hit(1, "same needle", false);
+        first.symbol = Some("svc".to_owned());
+        let mut second = hit(2, "same needle", false);
+        second.symbol = Some("svc".to_owned());
+        let res = grouping_result(vec![SearchFileGroup {
+            path: "a.rs".to_owned(),
+            total_matches: 2,
+            matches: vec![first, second],
+        }]);
+        let out = render_search_text(&res, &budgeted_opts(0));
+        assert!(out.starts_with("2 matches: same needle\n"), "{out}");
+        assert!(out.contains("  a.rs:1 [svc]\n  a.rs:2 [svc]\n"), "{out}");
+        let json: serde_json::Value = serde_json::from_str(&render_search_json(&res, &budgeted_opts(0))).unwrap();
+        assert_eq!(json["files"][0]["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(json["files"][0]["matches"][0]["symbol"], "svc");
+    }
+
+    #[test]
+    fn text_grouping_preserves_mixed_order_omissions_and_never_merges_clipped_hits() {
+        let partial = SearchFileGroup {
+            path: "partial.rs".to_owned(),
+            total_matches: 2,
+            matches: vec![hit(1, "same needle", false)],
+        };
+        let res = grouping_result(vec![
+            SearchFileGroup {
+                path: "a.rs".to_owned(),
+                total_matches: 2,
+                matches: vec![hit(1, "same needle", false), hit(2, "other needle", false)],
+            },
+            partial,
+            SearchFileGroup {
+                path: "clip.rs".to_owned(),
+                total_matches: 2,
+                matches: vec![hit(1, "same needle", true), hit(2, "same needle", true)],
+            },
+        ]);
+        let out = render_search_text(&res, &budgeted_opts(0));
+        assert!(out.contains("partial.rs (2 matches, +1 omitted)\n"), "{out}");
+        assert!(out.contains("clip.rs (2 matches)\n  L1: same needle\n  L2: same needle\n"), "{out}");
+        assert!(out.find("other needle").unwrap() < out.find("partial.rs").unwrap(), "{out}");
+        assert!(out.contains("+1 omitted matches"), "{out}");
+    }
+
+    #[test]
+    fn text_grouping_still_honors_limited_budget_and_notice() {
+        let res = grouping_result(vec![SearchFileGroup {
+            path: "a.rs".to_owned(),
+            total_matches: 8,
+            matches: (1..=8)
+                .map(|line| hit(line, &format!("same needle {}", "x".repeat(80)), false))
+                .collect(),
+        }]);
+        let out = render_search_text(&res, &budgeted_opts(40));
+        assert!(out.len() <= 40 * 4, "len={} {out}", out.len());
+        assert!(out.contains("omitted matches"), "{out}");
+    }
+
+    #[test]
+    fn positive_complete_single_file_root_scope_is_terse() {
+        let tmp = Tmp::new("single_scope");
+        tmp.write("a.rs", b"fn needle() {}\n");
+        let file = tmp.0.join("a.rs");
+        let opts = SearchOptions {
+            pattern: "needle".to_owned(),
+            paths: vec![file],
+            ..SearchOptions::default()
+        };
+        let res = execute_search(&opts).unwrap();
+        let out = render_search_text(&res, &opts);
+        assert!(out.contains("scope: 1 examined, 1 matched\n"), "{out}");
+        assert!(!out.contains("roots="), "{out}");
     }
 
     #[test]

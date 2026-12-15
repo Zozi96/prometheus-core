@@ -55,7 +55,7 @@ bytes), large-read advisories and reread warnings (zero raw bytes → warning
 length), reread denials (estimated read bytes → denial message length),
 allowed retries (zero raw bytes → the same estimate, cancelling the denial's
 credit), and at most one row per `compact`, `outline`, `slice`, `search`,
-`diff`, or `map` invocation whose output was actually reduced or clipped —
+`diff`, or `map` invocation whose output size changed or was clipped —
 `compact` counts every compaction including render overhead. For command
 rows `raw_bytes` minus `emitted_bytes` is the measured saving; warning rows
 add bytes, so only compare deltas within a single `rule_id` — the reread

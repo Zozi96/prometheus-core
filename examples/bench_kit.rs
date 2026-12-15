@@ -5,6 +5,7 @@
 
 use prometheus_core::compact::{compact_text, render_compact_text, CompactMode, CompactOptions};
 use prometheus_core::diff::{execute_diff, render_diff_text, DiffMode, DiffOptions};
+use prometheus_core::kit_util::approx_tokens;
 use prometheus_core::map::{execute_map, render_map_text, MapOptions};
 use prometheus_core::outline::{
     outline_source, render_outline_text, Lang, OutlineOptions,
@@ -22,10 +23,6 @@ struct BenchCase {
     src: String,
     selector: String,
     ext: &'static str,
-}
-
-fn approx_tokens(s: &str) -> usize {
-    s.len() / 4
 }
 
 fn median_us(mut samples_us: Vec<u128>) -> f64 {

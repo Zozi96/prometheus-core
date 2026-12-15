@@ -3,7 +3,7 @@
 use crate::budget::{self, KeepPolicy};
 use crate::check::Counts;
 use crate::kit_util::{approx_tokens, clip_end, strip_ansi_and_cr, write_spillover_log};
-use crate::logs::parse_log;
+use crate::logs::{is_count_summary_line, is_failing_line, parse_log};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -99,6 +99,10 @@ pub struct CompactResult {
     /// Byte length of the raw input this result was compacted from; metrics-only.
     #[serde(skip)]
     pub raw_bytes: usize,
+    /// Already-compact sanitized input that is cheaper to pass through than
+    /// the generated text rendering; metrics-only, never part of JSON.
+    #[serde(skip)]
+    pub shorter_text: Option<String>,
 }
 
 /// Run an external command, compact its combined stdout + stderr, and preserve its exit code.
@@ -509,26 +513,63 @@ pub fn format_diagnostic(g: &DiagnosticGroup) -> String {
     clip_end(&line, MAX_LINE_CHARS).0
 }
 
+/// Deduplicate whole uncut failing lines in first-seen order. Clipping happens
+/// only after grouping so distinct originals that share a clipped prefix stay
+/// distinct. Diagnostic source lines are already represented by their group.
+fn dedup_failing_lines<'a>(
+    raw_lines: &[&'a str],
+    diag_line_indices: &HashSet<usize>,
+    cap_unique: bool,
+) -> (Vec<String>, usize) {
+    let mut order: Vec<&'a str> = Vec::new();
+    let mut counts: HashMap<&'a str, usize> = HashMap::new();
+    for (idx, line) in raw_lines.iter().enumerate() {
+        if diag_line_indices.contains(&idx) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if !is_failing_line(trimmed) {
+            continue;
+        }
+        if let Some(count) = counts.get_mut(trimmed) {
+            *count += 1;
+        } else {
+            counts.insert(trimmed, 1);
+            order.push(trimmed);
+        }
+    }
+    let unique = order.len();
+    let keep = if cap_unique { 50 } else { unique };
+    let omitted = unique.saturating_sub(keep);
+    (order.into_iter().take(keep).map(|line| {
+        let clipped = clip_end(line, MAX_LINE_CHARS).0;
+        match counts.get(line).copied().unwrap_or(1) {
+            1 => clipped,
+            count => format!("{clipped} (x{count})"),
+        }
+    }).collect(), omitted)
+}
+
+
 pub fn compact_text(raw: &str, exit_code: Option<i32>, opts: &CompactOptions) -> CompactResult {
     let normalized = strip_ansi_and_cr(raw);
     let raw_lines_vec: Vec<&str> = normalized.lines().collect();
     let raw_lines = raw_lines_vec.len();
     let raw_tokens = approx_tokens(raw);
 
-    let (test_counts, mut failing_lines) = if matches!(opts.mode, CompactMode::Auto | CompactMode::Test)
-    {
-        let parsed = parse_log(&normalized, exit_code.map(i64::from));
-        let fl: Vec<String> = parsed
-            .failing_lines
-            .iter()
-            .map(|line| clip_end(line.trim(), MAX_LINE_CHARS).0)
-            .collect();
-        (parsed.counts, fl)
-    } else {
-        (None, Vec::new())
-    };
-
     let (diagnostics, diag_line_indices) = extract_diagnostics(&raw_lines_vec, opts.mode);
+    let test_mode = matches!(opts.mode, CompactMode::Auto | CompactMode::Test);
+    let (test_counts, failing_lines, omitted_failing) = if test_mode {
+        let parsed = parse_log(&normalized, exit_code.map(i64::from));
+        let (lines, omitted) = dedup_failing_lines(
+            &raw_lines_vec,
+            &diag_line_indices,
+            opts.max_tokens != 0,
+        );
+        (parsed.counts, lines, omitted)
+    } else {
+        (None, Vec::new(), 0)
+    };
 
     let mut filtered_lines: Vec<String> = Vec::new();
     for (idx, &line) in raw_lines_vec.iter().enumerate() {
@@ -537,6 +578,12 @@ pub fn compact_text(raw: &str, exit_code: Option<i32>, opts: &CompactOptions) ->
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if test_mode && is_failing_line(trimmed) {
+            continue;
+        }
+        if test_counts.is_some() && is_count_summary_line(trimmed) {
             continue;
         }
         if is_boilerplate_noise(trimmed, opts.mode) {
@@ -571,11 +618,6 @@ pub fn compact_text(raw: &str, exit_code: Option<i32>, opts: &CompactOptions) ->
         picked
     };
 
-    // Deduplicate failing_lines against diagnostic lines if identical
-    if !diagnostics.is_empty() && !failing_lines.is_empty() {
-        failing_lines.truncate(20);
-    }
-
     let mut result = CompactResult {
         mode: opts.mode.as_str().to_owned(),
         exit_code,
@@ -591,9 +633,20 @@ pub fn compact_text(raw: &str, exit_code: Option<i32>, opts: &CompactOptions) ->
         truncated: false,
         omitted_items: 0,
         raw_bytes: raw.len(),
+        shorter_text: None,
     };
+    if omitted_failing > 0 {
+        result.truncated = true;
+        result.omitted_items += omitted_failing;
+    }
 
-    let preview_text = render_compact_text_inner(&result, false);
+    let preview_text = render_compact_text_inner(&result);
+    let use_shorter_text = normalized.len() < preview_text.len()
+        && opts.save_log.is_none()
+        && opts.tail_lines == DEFAULT_COMPACT_TAIL_LINES
+        && matches!(exit_code, None | Some(0))
+        && !result.truncated
+        && !raw.chars().any(|ch| ch.is_control() && !ch.is_whitespace());
     let out_tok_est = approx_tokens(&preview_text);
     let need_spillover = opts.save_log.is_some()
         || (opts.allow_spillover
@@ -602,6 +655,9 @@ pub fn compact_text(raw: &str, exit_code: Option<i32>, opts: &CompactOptions) ->
         if let Some(path) = write_spillover_log(opts.save_log.as_deref(), "compact", &normalized) {
             result.log_path = Some(path.to_string_lossy().to_string());
         }
+    }
+    if use_shorter_text {
+        result.shorter_text = Some(normalized);
     }
 
     // The stored result stays untrimmed; both renders apply the tail
@@ -648,7 +704,11 @@ fn compact_trim_step(res: &mut CompactResult) -> bool {
             return true;
         }
         if first.message.chars().count() > 40 {
-            first.message = clip_end(&first.message, 40).0;
+            let clipped = clip_end(&first.message, 40).0;
+            if clipped.len() >= first.message.len() {
+                return false;
+            }
+            first.message = clipped;
             res.truncated = true;
             return true;
         }
@@ -665,17 +725,38 @@ fn compact_notice(res: &CompactResult) -> String {
     )
 }
 
-fn render_compact_text_inner(res: &CompactResult, with_footer: bool) -> String {
+fn render_compact_text_inner(res: &CompactResult) -> String {
     let mut out = String::new();
     let mut head_parts = Vec::new();
     if let Some(c) = res.test_counts {
-        head_parts.push(format!(
-            "tests: passed {} failed {} skipped {} total {}",
-            c.passed, c.failed, c.skipped, c.total
-        ));
+        let clean_pass = c.passed > 0
+            && c.passed == c.total
+            && c.failed == 0
+            && c.skipped == 0
+            && res.diagnostics.is_empty()
+            && res.failing_lines.is_empty();
+        let pure_failure = c.failed > 0
+            && c.failed == c.total
+            && c.passed == 0
+            && c.skipped == 0;
+        if clean_pass {
+            head_parts.push(format!("{} passed", c.passed));
+        } else if pure_failure {
+            head_parts.push(format!("{} failed", c.failed));
+        } else {
+            head_parts.push(format!(
+                "passed {} failed {} skipped {} total {}",
+                c.passed, c.failed, c.skipped, c.total
+            ));
+        }
     }
     if let Some(code) = res.exit_code {
-        head_parts.push(format!("exit {code}"));
+        let evidence_header = res.test_counts.is_some()
+            || !res.diagnostics.is_empty()
+            || !res.failing_lines.is_empty();
+        if code != 0 || evidence_header {
+            head_parts.push(format!("exit {code}"));
+        }
     }
     if !head_parts.is_empty() {
         out.push_str(&head_parts.join(" | "));
@@ -687,7 +768,8 @@ fn render_compact_text_inner(res: &CompactResult, with_footer: bool) -> String {
         out.push('\n');
     }
     for f in &res.failing_lines {
-        out.push_str(&format!("fail: {f}\n"));
+        out.push_str(f);
+        out.push('\n');
     }
     for l in &res.lines {
         out.push_str(l);
@@ -697,55 +779,60 @@ fn render_compact_text_inner(res: &CompactResult, with_footer: bool) -> String {
         out.push_str(&compact_notice(res));
         out.push('\n');
     }
-    if with_footer {
-        let cur_tok = approx_tokens(&out);
-        let pct = if res.raw_tokens > 0 {
-            (1.0 - (cur_tok as f64 / res.raw_tokens as f64)) * 100.0
-        } else {
-            0.0
-        };
-        let mut footer = format!(
-            "raw: {}L (~{} tok) -> ~{} tok ({:.1}% saved)",
-            res.raw_lines, res.raw_tokens, cur_tok, pct
-        );
-        if let Some(path) = &res.log_path {
-            footer.push_str(&format!(" | log: {path}"));
-        }
-        out.push_str(&footer);
-        out.push('\n');
-    }
     out
 }
 
-pub fn render_compact_text(res: &CompactResult, max_tokens: usize) -> String {
+fn render_compact_text_content(res: &CompactResult, max_tokens: usize) -> String {
+    if let Some(shorter) = &res.shorter_text {
+        let unlimited_or_fits = match budget::tokens_to_bytes(max_tokens) {
+            None => true,
+            Some(budget) => shorter.len() <= budget,
+        };
+        if unlimited_or_fits {
+            return shorter.clone();
+        }
+    }
     let Some(budget) = budget::tokens_to_bytes(max_tokens) else {
-        return render_compact_text_inner(res, true);
+        return render_compact_text_inner(res);
     };
     let mut trimmed = res.clone();
     budget::trim_structured(
         &mut trimmed,
         max_tokens,
-        |s| render_compact_text_inner(s, true),
+        render_compact_text_inner,
         compact_trim_step,
     );
-    let rendered = render_compact_text_inner(&trimmed, true);
+    let rendered = render_compact_text_inner(&trimmed);
     if rendered.len() <= budget {
         return rendered;
-    }
-    // Structured trimming is exhausted (lines/failing_lines empty, at
-    // most one diagnostic left) and the output still exceeds the
-    // budget. Drop the savings footer first so metadata never crowds
-    // out the surviving diagnostic or header.
-    let rendered_no_footer = render_compact_text_inner(&trimmed, false);
-    if rendered_no_footer.len() <= budget {
-        return rendered_no_footer;
     }
     let notice = if trimmed.truncated && trimmed.omitted_items > 0 {
         compact_notice(&trimmed)
     } else {
         "... (truncated; see full log or --max-tokens)".to_owned()
     };
-    budget::finish_text(rendered_no_footer, max_tokens, KeepPolicy::Tail, &notice)
+    budget::finish_text(rendered, max_tokens, KeepPolicy::Tail, &notice)
+}
+
+pub fn render_compact_text(res: &CompactResult, max_tokens: usize) -> String {
+    let Some(path) = &res.log_path else {
+        return render_compact_text_content(res, max_tokens);
+    };
+    let pointer = format!("log: {path}\n");
+    if max_tokens == 0 {
+        return format!("{pointer}{}", render_compact_text_content(res, 0));
+    }
+    let reserved = budget::tokens_for_bytes(pointer.len());
+    if max_tokens <= reserved {
+        // The recovery pointer is mandatory evidence; at a tiny budget it is
+        // the one line allowed to exceed the nominal byte cap.
+        return pointer;
+    }
+    let body_tokens = max_tokens - reserved;
+    format!(
+        "{pointer}{}",
+        render_compact_text_content(res, body_tokens)
+    )
 }
 
 pub fn render_compact_json(res: &CompactResult, max_tokens: usize) -> String {
@@ -846,8 +933,7 @@ src/C.cs(7,1): warning CS0168: Unused variable 'x' [/tmp/App.csproj]\n\
         assert_eq!(
             full,
             "line-01\nline-02\nline-03\nline-04\nline-05\nline-06\nline-07\nline-08\n\
-             line-09\nline-10\nline-11\nline-12\n\
-             raw: 12L (~24 tok) -> ~24 tok (0.0% saved)\n"
+             line-09\nline-10\nline-11\nline-12\n"
         );
         let exact = full.len().div_ceil(4);
         assert_eq!(render_compact_text(&res, exact), full);
@@ -858,8 +944,7 @@ src/C.cs(7,1): warning CS0168: Unused variable 'x' [/tmp/App.csproj]\n\
         assert_eq!(
             less,
             "line-10\nline-11\nline-12\n\
-             ... (+9 omitted lines/diagnostics; see full log or --max-tokens)\n\
-             raw: 12L (~24 tok) -> ~22 tok (8.3% saved)\n"
+             ... (+9 omitted lines/diagnostics; see full log or --max-tokens)\n"
         );
         assert!(less.len() <= (exact - 1) * 4);
         // Budget smaller than the notice: the notice alone.
@@ -915,8 +1000,8 @@ src/C.cs(7,1): warning CS0168: Unused variable 'x' [/tmp/App.csproj]\n\
         };
         let res = compact_text(&raw, None, &opts);
         assert_eq!(res.lines.len(), 10);
-        let text = render_compact_text(&res, 500);
-        let json = render_compact_json(&res, 500);
+        let text = render_compact_text(&res, 496);
+        let json = render_compact_json(&res, 496);
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         let json_lines: Vec<String> = parsed["lines"]
             .as_array()
@@ -980,7 +1065,7 @@ src/C.cs(7,1): warning CS0168: Unused variable 'x' [/tmp/App.csproj]\n\
     }
 
     #[test]
-    fn compact_text_tight_budget_keeps_only_diagnostic_over_savings_footer() {
+    fn compact_text_exact_budget_keeps_diagnostic_without_footer() {
         let raw = "src/main.rs:10:5: error: type mismatch on return value\n";
         let opts = CompactOptions {
             mode: CompactMode::Build,
@@ -990,15 +1075,24 @@ src/C.cs(7,1): warning CS0168: Unused variable 'x' [/tmp/App.csproj]\n\
         };
         let res = compact_text(raw, Some(1), &opts);
         assert_eq!(res.diagnostics.len(), 1);
-        let without_footer = render_compact_text_inner(&res, false);
-        let with_footer = render_compact_text_inner(&res, true);
-        // Budget fits header + diagnostic, but cannot fit the savings footer.
-        let tight_tokens = without_footer.len().div_ceil(4);
-        assert!(with_footer.len() > tight_tokens * 4);
+        let full = render_compact_text(&res, 0);
+        let tight_tokens = full.len().div_ceil(4);
         let out = render_compact_text(&res, tight_tokens);
         assert!(out.len() <= tight_tokens * 4, "over budget: {out:?}");
         assert!(out.contains("type mismatch on return value"), "{out}");
-        assert!(!out.contains("raw:"), "footer must be dropped first: {out}");
+    }
+
+    #[test]
+    fn compact_text_tight_budget_preserves_log_pointer() {
+        let mut res = generic_lines_result();
+        res.log_path = Some("/tmp/compact-full.log".to_owned());
+        let pointer = "log: /tmp/compact-full.log\n";
+        assert_eq!(render_compact_text(&res, 1), pointer);
+        assert_eq!(render_compact_text(&res, 5), pointer);
+        let wide = render_compact_text(&res, 100);
+        assert!(wide.starts_with(pointer), "{wide}");
+        assert!(wide.contains("line-12"), "{wide}");
+        assert!(!wide.contains("raw:"), "no savings footer: {wide}");
     }
 
     #[test]
@@ -1013,11 +1107,53 @@ src/C.cs(7,1): warning CS0168: Unused variable 'x' [/tmp/App.csproj]\n\
         let res = compact_text(raw, Some(1), &opts);
         // Budget too small even for the diagnostic line alone.
         let out = render_compact_text(&res, 5);
-        assert!(!out.contains("raw:"), "footer must not displace notice: {out}");
         assert!(
             out.contains("truncated; see full log or --max-tokens"),
             "must emit truncation notice: {out}"
         );
+    }
+
+    #[test]
+    fn compact_text_clean_pytest_pass_is_terse_and_not_duplicated() {
+        let opts = CompactOptions {
+            allow_spillover: false,
+            ..CompactOptions::default()
+        };
+        let res = compact_text("1 passed in 0.05s\n", Some(0), &opts);
+        assert_eq!(render_compact_text(&res, 0), "1 passed | exit 0\n");
+    }
+
+    #[test]
+    fn compact_text_dedupes_whole_failing_lines_and_removes_tail_duplicates() {
+        let failure = "FAILED tests/test_cart.py::test_price - AssertionError: 120 != 100";
+        let raw = format!("{failure}\n{failure}\n{failure}\n{failure}\n{failure}\n1 failed in 0.03s\n");
+        let opts = CompactOptions {
+            mode: CompactMode::Test,
+            allow_spillover: false,
+            ..CompactOptions::default()
+        };
+        let res = compact_text(&raw, Some(1), &opts);
+        assert_eq!(res.failing_lines.len(), 1, "{:?}", res.failing_lines);
+        assert!(res.failing_lines[0].ends_with("(x5)"), "{:?}", res.failing_lines);
+        assert!(res.lines.is_empty(), "tail must not duplicate failures: {:?}", res.lines);
+        let out = render_compact_text(&res, 0);
+        assert_eq!(out.matches("AssertionError: 120 != 100").count(), 1, "{out}");
+        assert!(out.contains("exit 1"), "{out}");
+    }
+
+    #[test]
+    fn compact_text_does_not_merge_distinct_failures_sharing_a_clipped_prefix() {
+        let a = format!("FAILED tests/test_cart.py::test_price - {}-a", "a".repeat(300));
+        let b = format!("FAILED tests/test_cart.py::test_price - {}-b", "a".repeat(300));
+        let raw = format!("{a}\n{b}\n1 failed in 0.03s\n");
+        let opts = CompactOptions {
+            mode: CompactMode::Test,
+            allow_spillover: false,
+            ..CompactOptions::default()
+        };
+        let res = compact_text(&raw, Some(1), &opts);
+        assert_eq!(res.failing_lines.len(), 2, "{:?}", res.failing_lines);
+        assert!(!res.failing_lines.iter().any(|line| line.contains("(x2)")));
     }
 
     #[test]
