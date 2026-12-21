@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -32,11 +33,27 @@ pub enum Host {
     Standalone,
 }
 
+static VIA: OnceLock<Host> = OnceLock::new();
+
+/// Mark this process as a hook-rewritten command of the host called `name`
+/// (`--via`). False when the name is unknown.
+pub fn set_via(name: &str) -> bool {
+    serde_json::from_value(serde_json::Value::from(name)).is_ok_and(|host| VIA.set(host).is_ok())
+}
+
+/// Whether a hook rewrote a native command into this one.
+pub fn is_rewritten() -> bool {
+    VIA.get().is_some()
+}
+
 /// Host for CLI (non-hook) metric rows, detected only from fixed, known
 /// nonempty environment markers. Marker values are never read beyond
 /// emptiness and never serialized; zero or multiple distinct markers are
 /// ambiguous and yield `Standalone`.
 pub fn command_host() -> Host {
+    if let Some(host) = VIA.get() {
+        return *host;
+    }
     let mut found: Option<Host> = None;
     for (var, host) in [
         ("ANTIGRAVITY_CONVERSATION_ID", Host::Antigravity),
@@ -44,6 +61,7 @@ pub fn command_host() -> Host {
         ("DEVIN_PROJECT_DIR", Host::Devin),
         ("CLAUDECODE", Host::Claude),
         ("FACTORY_DROID_SESSION_ID", Host::Droid),
+        ("FACTORY_SESSION_ID", Host::Droid),
         ("GROK_SESSION_ID", Host::Grok),
         ("HERMES_SESSION_ID", Host::Hermes),
         ("MUSE_SESSION_ID", Host::Muse),
@@ -88,6 +106,9 @@ struct Row {
     rule_id: Rule,
     raw_bytes: usize,
     emitted_bytes: usize,
+    /// The row's command replaced a native one through the hook.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rewritten: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -97,10 +118,13 @@ struct Total {
     emitted_bytes: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Totals {
     by_host: BTreeMap<Host, Total>,
     by_rule: BTreeMap<Rule, Total>,
+    by_host_rule: BTreeMap<Host, BTreeMap<Rule, Total>>,
+    /// Kit commands that ran because a hook rewrote a native one.
+    rewritten: Total,
 }
 
 /// One hook-rule outcome, carried as data from the hook decision to the
@@ -134,6 +158,7 @@ pub fn record(host: Host, rule_id: Rule, raw_bytes: usize, emitted_bytes: usize)
             rule_id,
             raw_bytes,
             emitted_bytes,
+            rewritten: is_rewritten(),
         });
     }
 }
@@ -168,32 +193,64 @@ fn write_appended(file: &mut File, line: &[u8]) -> std::io::Result<()> {
     file.write_all(line)
 }
 
-/// Aggregated totals as `{"by_host": {...}, "by_rule": {...}}`; empty maps when
-/// the file is absent or refused. Never creates the file.
-pub fn totals() -> String {
-    let mut by_host: BTreeMap<Host, Total> = BTreeMap::new();
-    let mut by_rule: BTreeMap<Rule, Total> = BTreeMap::new();
+/// Seconds in a `<N>m`, `<N>h` or `<N>d` window.
+pub fn parse_window(text: &str) -> Option<u64> {
+    let (digits, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
+    let seconds = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return None,
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(seconds)
+}
+
+/// Aggregated totals by host, by rule, and by both; empty maps when the file
+/// is absent or refused. `window` keeps only the last that many seconds. Never
+/// creates the file.
+pub fn totals(window: Option<u64>) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let since = window.map_or(0, |w| now.saturating_sub(w));
+    let mut totals = Totals::default();
     if let Some(file) = open_metrics(false) {
         if file.try_lock_shared().is_ok() {
             let reader = std::io::BufReader::new(file.take(MAX_BYTES));
             for line in reader.split(b'\n') {
                 let Ok(bytes) = line else { break };
-                let Ok(row) = serde_json::from_slice::<Row>(&bytes) else {
+                let Ok(mut row) = serde_json::from_slice::<Row>(&bytes) else {
                     continue;
                 };
-                accumulate(&mut by_host, row.host, &row);
-                accumulate(&mut by_rule, row.rule_id, &row);
+                if row.timestamp < since {
+                    continue;
+                }
+                if row.rule_id == Rule::ShellRewrite {
+                    // Older rows hold command lengths, not output bytes.
+                    (row.raw_bytes, row.emitted_bytes) = (0, 0);
+                }
+                totals.by_host.entry(row.host).or_default().add(&row);
+                totals.by_rule.entry(row.rule_id).or_default().add(&row);
+                let by_rule = totals.by_host_rule.entry(row.host).or_default();
+                by_rule.entry(row.rule_id).or_default().add(&row);
+                if row.rewritten {
+                    totals.rewritten.add(&row);
+                }
             }
         }
     }
-    serde_json::to_string(&Totals { by_host, by_rule }).unwrap_or_else(|_| "{}".to_string())
+    serde_json::to_string(&totals).unwrap_or_else(|_| "{}".to_string())
 }
 
-fn accumulate<K: Ord>(map: &mut BTreeMap<K, Total>, key: K, row: &Row) {
-    let total = map.entry(key).or_default();
-    total.count = total.count.saturating_add(1);
-    total.raw_bytes = total.raw_bytes.saturating_add(row.raw_bytes as u64);
-    total.emitted_bytes = total.emitted_bytes.saturating_add(row.emitted_bytes as u64);
+impl Total {
+    fn add(&mut self, row: &Row) {
+        self.count = self.count.saturating_add(1);
+        self.raw_bytes = self.raw_bytes.saturating_add(row.raw_bytes as u64);
+        self.emitted_bytes = self.emitted_bytes.saturating_add(row.emitted_bytes as u64);
+    }
 }
 
 /// Open `savings.jsonl` under `<home>/.agents/prometheus/metrics`, walking each

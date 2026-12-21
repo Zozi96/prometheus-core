@@ -135,10 +135,33 @@ pub struct SearchResult {
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_roots: usize,
     pub filters: SearchFilters,
-    /// Byte length of matching raw lines (or displayed paths for --files-only);
-    /// metrics-only, never serialized.
+    /// Bytes `grep -n` would print for the same matches (or the displayed paths
+    /// for --files-only); metrics-only, never serialized.
     #[serde(skip)]
     pub raw_bytes: usize,
+    /// Named files whose matches cannot be shown (binary or too large).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Named roots that do not exist; the others were searched.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+}
+
+/// What to say about a file named on the command line that has no showable
+/// text: `grep` reports that it matches, so silence would be a false absence.
+fn unreadable_file_note(path: &Path, disp: &str, re: &regex::Regex) -> Option<String> {
+    let mut reader = std::io::BufReader::new(File::open(path).ok()?);
+    let (mut line, mut hits, mut binary) = (Vec::new(), 0usize, false);
+    while std::io::BufRead::read_until(&mut reader, b'\n', &mut line).ok()? > 0 {
+        binary |= line.contains(&0);
+        hits += usize::from(re.is_match(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n'])));
+        line.clear();
+    }
+    match (hits, binary) {
+        (0, _) => None,
+        (_, true) => Some(format!("Binary file {disp} matches")),
+        _ => Some(format!("{disp}: {hits} matching lines not shown (file over 16 MiB)")),
+    }
 }
 
 fn read_searchable_text(path: &Path) -> Option<String> {
@@ -176,8 +199,8 @@ fn collect_candidate_files(
     opts: &SearchOptions,
     roots: &[PathBuf],
 ) -> Result<Vec<(PathBuf, String)>, SearchError> {
-    for p in roots {
-        if !p.exists() {
+    if !roots.iter().any(|p| p.exists()) {
+        if let Some(p) = roots.first() {
             return Err(SearchError::Io(format!(
                 "{}: No such file or directory",
                 p.display()
@@ -189,6 +212,9 @@ fn collect_candidate_files(
     let mut candidates = Vec::new();
 
     for root in roots {
+        if !root.exists() {
+            continue;
+        }
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         if root.is_file() {
             let disp = display_rel(root);
@@ -301,9 +327,14 @@ pub fn execute_search(opts: &SearchOptions) -> Result<SearchResult, SearchError>
     let mut total_files = 0usize;
     let mut examined_files = 0usize;
     let mut raw_bytes = 0usize;
+    let one_file = single_file_root(&roots);
+    let mut notes = Vec::new();
 
     for (path, disp) in candidates {
         let Some(text) = read_searchable_text(&path) else {
+            if roots.contains(&path) {
+                notes.extend(unreadable_file_note(&path, &disp, &re));
+            }
             continue;
         };
         examined_files += 1;
@@ -322,7 +353,8 @@ pub fn execute_search(opts: &SearchOptions) -> Result<SearchResult, SearchError>
             if let Some(m) = re.find(raw_line) {
                 file_matches += 1;
                 if !opts.files_only {
-                    raw_bytes += piece.len();
+                    let prefix = if one_file { 0 } else { disp.len() + 1 };
+                    raw_bytes += prefix + (idx + 1).to_string().len() + 1 + piece.len();
                 }
                 if !opts.files_only && (opts.max_per_file == 0 || kept.len() < opts.max_per_file) {
                     let (clipped_txt, clipped) =
@@ -413,7 +445,9 @@ pub fn execute_search(opts: &SearchOptions) -> Result<SearchResult, SearchError>
         filters,
         opts.files_only,
     );
-    res.raw_bytes = raw_bytes;
+    res.raw_bytes = raw_bytes + notes.iter().map(|n| n.len() + 1).sum::<usize>();
+    res.notes = notes;
+    res.missing = roots.iter().filter(|p| !p.exists()).map(|p| display_rel(p)).collect();
     Ok(res)
 }
 
@@ -449,6 +483,8 @@ fn build_search_result(
         omitted_roots: 0,
         filters,
         raw_bytes: 0,
+        notes: Vec::new(),
+        missing: Vec::new(),
     }
 }
 
@@ -588,6 +624,59 @@ fn search_notice(res: &SearchResult) -> String {
 }
 
 pub fn render_search_text(res: &SearchResult, opts: &SearchOptions) -> String {
+    let rendered = render_search_grouped(res, opts);
+    let mut out = match native_search_text(res, opts) {
+        Some(native) if native.len() < rendered.len() => native,
+        _ => rendered,
+    };
+    for note in &res.notes {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(note);
+        out.push('\n');
+    }
+    out
+}
+
+fn single_file_root(roots: &[PathBuf]) -> bool {
+    matches!(roots, [root] if root.is_file())
+}
+
+/// The same matches as `grep -n` prints them. Only when every root is a file
+/// that was examined, so no filter needs reporting, nothing was cut and no
+/// extra annotation was asked for. Small results are shorter this way.
+fn native_search_text(res: &SearchResult, opts: &SearchOptions) -> Option<String> {
+    if res.total_matches == 0
+        || opts.annotate_symbols
+        || res.truncated
+        || res.examined_files != opts.paths.len()
+        || !opts.paths.iter().all(|p| p.is_file())
+        || res.files.len() != res.total_files
+        || (!opts.files_only && res.shown_matches != res.total_matches)
+        || res.files.iter().any(|f| f.matches.iter().any(|m| m.clipped))
+    {
+        return None;
+    }
+    let one_file = single_file_root(&opts.paths);
+    let mut out = String::new();
+    for file in &res.files {
+        if opts.files_only {
+            out.push_str(&file.path);
+            out.push('\n');
+        }
+        for m in &file.matches {
+            if !one_file {
+                out.push_str(&file.path);
+                out.push(':');
+            }
+            out.push_str(&format!("{}:{}\n", m.line, m.text));
+        }
+    }
+    Some(out)
+}
+
+fn render_search_grouped(res: &SearchResult, opts: &SearchOptions) -> String {
     if opts.max_tokens == 0 {
         return render_search_text_inner(res, opts, true);
     }
@@ -973,6 +1062,8 @@ mod tests {
             omitted_roots: 0,
             filters: SearchFilters::default(),
             raw_bytes: 0,
+            notes: Vec::new(),
+            missing: Vec::new(),
         }
     }
 
@@ -991,7 +1082,7 @@ mod tests {
         let (t1, t2, t3, t4) = sample_texts();
         let res = sample_result();
         let scope = "scope: 2 examined, 2 matched, roots=., hidden=false, no_ignore=false, include_noise=false\n";
-        let full = render_search_text(&res, &budgeted_opts(0));
+        let full = render_search_grouped(&res, &budgeted_opts(0));
         assert_eq!(
             full,
             format!(
@@ -1001,11 +1092,11 @@ mod tests {
         );
         let exact = full.len().div_ceil(4);
         // Exact fit: the whole rendering survives.
-        assert_eq!(render_search_text(&res, &budgeted_opts(exact)), full);
+        assert_eq!(render_search_grouped(&res, &budgeted_opts(exact)), full);
         // One token less: head is kept (all of a.rs, nothing of b.rs),
         // the cut lands on a line end, and the search notice survives
         // with the recomputed counts.
-        let less = render_search_text(&res, &budgeted_opts(exact - 1));
+        let less = render_search_grouped(&res, &budgeted_opts(exact - 1));
         assert_eq!(
             less,
             format!(
@@ -1015,7 +1106,7 @@ mod tests {
         );
         assert!(less.len() <= (exact - 1) * 4);
         // Budget smaller than the notice: the notice alone.
-        let tiny = render_search_text(&res, &budgeted_opts(10));
+        let tiny = render_search_grouped(&res, &budgeted_opts(10));
         assert_eq!(
             tiny,
             "... (+4 omitted matches across 2 files; narrow with --glob/--type or --max-tokens)\n"
@@ -1162,6 +1253,8 @@ mod tests {
             omitted_roots: 0,
             filters: SearchFilters::default(),
             raw_bytes: 0,
+            notes: Vec::new(),
+            missing: Vec::new(),
         }
     }
 
@@ -1179,7 +1272,7 @@ mod tests {
                 matches: vec![hit(3, "same needle", false)],
             },
         ]);
-        let out = render_search_text(&res, &budgeted_opts(0));
+        let out = render_search_grouped(&res, &budgeted_opts(0));
         assert!(out.starts_with(
             "3 matches: same needle\n  a.rs:1\n  a.rs:2\n  b.rs:3\n"
         ), "{out}");
@@ -1197,7 +1290,7 @@ mod tests {
             total_matches: 2,
             matches: vec![first, second],
         }]);
-        let out = render_search_text(&res, &budgeted_opts(0));
+        let out = render_search_grouped(&res, &budgeted_opts(0));
         assert!(out.starts_with("2 matches: same needle\n"), "{out}");
         assert!(out.contains("  a.rs:1 [svc]\n  a.rs:2 [svc]\n"), "{out}");
         let json: serde_json::Value = serde_json::from_str(&render_search_json(&res, &budgeted_opts(0))).unwrap();
@@ -1257,7 +1350,7 @@ mod tests {
             ..SearchOptions::default()
         };
         let res = execute_search(&opts).unwrap();
-        let out = render_search_text(&res, &opts);
+        let out = render_search_grouped(&res, &opts);
         assert!(out.contains("scope: 1 examined, 1 matched\n"), "{out}");
         assert!(!out.contains("roots="), "{out}");
     }
@@ -1292,7 +1385,7 @@ mod tests {
         assert_eq!(dup_res.examined_files, 0);
         assert_eq!(dup_res.total_files, 0);
         assert_eq!(dup_res.total_matches, 0);
-        let dup_txt = render_search_text(&dup_res, &dup_glob_opts);
+        let dup_txt = render_search_grouped(&dup_res, &dup_glob_opts);
         assert!(dup_txt.contains("0 matches"), "{dup_txt}");
         assert!(dup_txt.contains("0 examined"), "{dup_txt}");
         assert!(dup_txt.contains("globs=[.github/workflows/*.yml]"), "{dup_txt}");
@@ -1312,7 +1405,7 @@ mod tests {
         assert_eq!(hit_res.examined_files, 1);
         assert_eq!(hit_res.total_files, 1);
         assert_eq!(hit_res.total_matches, 1);
-        let hit_txt = render_search_text(&hit_res, &hit_opts);
+        let hit_txt = render_search_grouped(&hit_res, &hit_opts);
         assert!(hit_txt.contains("1 examined, 1 matched"), "{hit_txt}");
         assert!(hit_txt.contains("core-native"), "{hit_txt}");
 
@@ -1326,7 +1419,7 @@ mod tests {
         assert_eq!(miss_res.examined_files, 1);
         assert_eq!(miss_res.total_files, 0);
         assert_eq!(miss_res.total_matches, 0);
-        let miss_txt = render_search_text(&miss_res, &miss_opts);
+        let miss_txt = render_search_grouped(&miss_res, &miss_opts);
         assert!(miss_txt.contains("0 matches"), "{miss_txt}");
         assert!(miss_txt.contains("1 examined, 0 matched"), "{miss_txt}");
         let miss_json: serde_json::Value =
@@ -1356,7 +1449,7 @@ mod tests {
         let res = execute_search(&opts).unwrap();
         assert_eq!(res.examined_files, 2); // a.rs + b.rs; duplicate a.rs and binary bin.rs skipped
         assert_eq!(res.total_files, 1);
-        let txt = render_search_text(&res, &opts);
+        let txt = render_search_grouped(&res, &opts);
         assert!(!txt.contains("\ninjected_line"), "{txt}");
         assert!(txt.contains("bad\\ninjected_line"), "{txt}");
         assert!(txt.contains("hidden=true, no_ignore=true, include_noise=true"), "{txt}");
@@ -1469,6 +1562,8 @@ mod tests {
             omitted_roots: 0,
             filters: SearchFilters::default(),
             raw_bytes: 0,
+            notes: Vec::new(),
+            missing: Vec::new(),
         };
         let zero_tiny = render_search_text(&zero, &budgeted_opts(1));
         assert!(!zero_tiny.is_empty());

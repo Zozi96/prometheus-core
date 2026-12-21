@@ -31,8 +31,8 @@ use prometheus_core::outline::{
 };
 use prometheus_core::search::{execute_search, render_search_json, render_search_text, SearchOptions};
 use prometheus_core::slice::{
-    parse_and_execute_slices_partial, render_slice_json, render_slice_text, SliceOptions,
-    DEFAULT_SLICE_MAX_TOKENS,
+    parse_and_execute_slices_partial, parse_spec, render_slice_json, render_slice_text,
+    SliceOptions, SliceTarget, DEFAULT_SLICE_MAX_TOKENS,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -148,6 +148,7 @@ options:
   --root <dir>            Repository path (default: .)
   --status                Compact branch/staged/unstaged/untracked summary
   --staged, --cached      Diff index vs HEAD
+  --unstaged              Diff working tree vs index (plain `git diff`)
   --base <ref>            Diff working tree vs <ref>
   --commit <rev>          Show compact commit diff for <rev>
   --stat                  Summary + touched symbols only (no hunks)
@@ -194,7 +195,7 @@ fn wire_len(s: &str) -> usize {
 /// Metrics failures are silent and never alter the reply.
 fn emit_measured(rule: Rule, raw: usize, clipped: bool, rendered: &str) {
     emit_output(rendered);
-    if clipped || raw != wire_len(rendered) {
+    if clipped || raw != wire_len(rendered) || metrics::is_rewritten() {
         metrics::record(metrics::command_host(), rule, raw, wire_len(rendered));
     }
 }
@@ -205,7 +206,7 @@ fn emit_measured(rule: Rule, raw: usize, clipped: bool, rendered: &str) {
 fn emit_measured_exact(rule: Rule, raw: usize, clipped: bool, rendered: &str) {
     print!("{rendered}");
     let _ = std::io::stdout().flush();
-    if clipped || raw != rendered.len() {
+    if clipped || raw != rendered.len() || metrics::is_rewritten() {
         metrics::record(metrics::command_host(), rule, raw, rendered.len());
     }
 }
@@ -443,11 +444,30 @@ fn run_slice(raw: &[String]) -> i32 {
     };
 
     if result.succeeded_specs == 0 {
+        // A rewritten `cat`, `head`, `tail` or `sed -n` on a file `slice` does
+        // not take (binary, device, too large) prints what the original would.
+        if metrics::is_rewritten()
+            && result.errors.iter().all(|e| {
+                [": binary file skipped", ": not a regular file", " bytes limit"]
+                    .iter()
+                    .any(|end| e.message.ends_with(end))
+            })
+        {
+            return raw_specs.iter().map(|spec| copy_raw_lines(spec)).max().unwrap_or(1);
+        }
         for err in &result.errors {
             eprintln!("prometheus-kit slice: {}", err.message);
         }
         if json_mode {
             emit_output(&render_slice_json(&result, opts.max_tokens));
+        }
+        // `cat`, `sed` and `head` succeed on an empty file or a range past its
+        // end; a rewritten command must not break the `&&` that follows it.
+        let nothing_to_print = |m: &str| {
+            m.ends_with(": file is empty (0 lines)") || m.contains(" exceeds file length (")
+        };
+        if metrics::is_rewritten() && result.errors.iter().all(|e| nothing_to_print(&e.message)) {
+            return 0;
         }
         return 1;
     }
@@ -476,6 +496,54 @@ fn run_slice(raw: &[String]) -> i32 {
     }
     emit_measured(Rule::Slice, result.raw_bytes, clipped, &rendered);
     0
+}
+
+/// Copy the lines `spec` selects to stdout, byte for byte.
+fn copy_raw_lines(spec: &str) -> i32 {
+    use std::io::BufRead;
+    let Ok(spec) = parse_spec(spec) else { return 2 };
+    let copy = || -> std::io::Result<()> {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(&spec.path)?);
+        let mut out = std::io::stdout().lock();
+        if spec.target == SliceTarget::Ranges(vec![(1, usize::MAX)]) {
+            // The whole file, which may be one endless line.
+            std::io::copy(&mut reader, &mut out)?;
+            return out.flush();
+        }
+        let mut last = std::collections::VecDeque::new();
+        let (mut line, mut number) = (Vec::new(), 0usize);
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            number += 1;
+            match &spec.target {
+                SliceTarget::Ranges(ranges) => {
+                    if ranges.iter().any(|(from, to)| (*from..=*to).contains(&number)) {
+                        out.write_all(&line)?;
+                    } else if ranges.iter().all(|(_, to)| number > *to) {
+                        break;
+                    }
+                }
+                SliceTarget::Tail(count) => {
+                    last.push_back(line.clone());
+                    if last.len() > *count {
+                        last.pop_front();
+                    }
+                }
+                SliceTarget::Selector(_) => break,
+            }
+            line.clear();
+        }
+        for line in last {
+            out.write_all(&line)?;
+        }
+        out.flush()
+    };
+    match copy() {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("prometheus-kit slice: {}: {err}", spec.path.display());
+            1
+        }
+    }
 }
 
 fn run_compact(raw: &[String]) -> i32 {
@@ -655,7 +723,22 @@ fn run_kept_command(command: &[String], mut opts: CompactOptions) -> i32 {
     result.raw_bytes = raw.len();
     let summary = render_compact_text(&result, opts.max_tokens);
     let rendered = format!("{log_line}{summary}");
-    emit_measured_exact(Rule::Compact, raw.len(), true, &rendered);
+    if raw.len() <= rendered.len() {
+        // The whole output costs no more than its summary: print it and drop
+        // the log nobody will need.
+        let _ = std::fs::remove_file(&log_path);
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&raw);
+        let _ = out.flush();
+        if metrics::is_rewritten() {
+            metrics::record(metrics::command_host(), Rule::Compact, raw.len(), raw.len());
+        }
+        return code;
+    }
+    // A rewritten `… | tail -N` would not have printed the whole log, and how
+    // much it would have printed is unknown here: claim no saving.
+    let native = if metrics::is_rewritten() { rendered.len() } else { raw.len() };
+    emit_measured_exact(Rule::Compact, native, true, &rendered);
     code
 }
 
@@ -784,7 +867,10 @@ fn run_search(raw: &[String]) -> i32 {
                 });
             }
             emit_measured(Rule::Search, res.raw_bytes, clipped, &rendered);
-            0
+            for path in &res.missing {
+                eprintln!("prometheus-kit search: {path}: No such file or directory");
+            }
+            if res.missing.is_empty() { 0 } else { 2 }
         }
         Err(err) => {
             eprintln!("prometheus-kit search: {}", err.message());
@@ -819,6 +905,10 @@ fn run_diff(raw: &[String]) -> i32 {
                 }
                 "--staged" | "--cached" => {
                     opts.mode = DiffMode::Staged;
+                    mode_count += 1;
+                }
+                "--unstaged" => {
+                    opts.mode = DiffMode::Unstaged;
                     mode_count += 1;
                 }
                 "--base" => match next_val(raw, &mut i, "--base", DIFF_USAGE) {
@@ -870,11 +960,12 @@ fn run_diff(raw: &[String]) -> i32 {
 
     if mode_count > 1 {
         eprintln!(
-            "prometheus-kit diff: --status, --staged, --base, and --commit are mutually exclusive"
+            "prometheus-kit diff: --status, --staged, --unstaged, --base, and --commit are mutually exclusive"
         );
         return 2;
     }
 
+    opts.native_stat = metrics::is_rewritten();
     match execute_diff(&opts) {
         Ok(out) => {
             let rendered = if json_mode {
@@ -1047,8 +1138,8 @@ options:
   -h, --help        Show help";
 
 const METRICS_USAGE: &str = "\
-usage: prometheus-kit metrics
-Print local totals by host and rule. Set PROMETHEUS_KIT_NO_METRICS to disable writes.";
+usage: prometheus-kit metrics [--since <N>m|h|d]
+Print local totals by host and rule. --since keeps only recent rows. Set PROMETHEUS_KIT_NO_METRICS to disable writes.";
 
 fn run_hook_cmd(raw: &[String]) -> i32 {
     let mut host: Option<String> = None;
@@ -1163,7 +1254,15 @@ fn run_droid_mode_cmd(raw: &[String]) -> i32 {
 }
 
 fn main() {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
+    // The shell hook adds `--via <host>` to the commands it rewrites.
+    if raw.first().is_some_and(|arg| arg == "--via") {
+        if !raw.get(1).is_some_and(|host| metrics::set_via(host)) {
+            eprintln!("prometheus-kit: --via expects a known host");
+            std::process::exit(2);
+        }
+        raw.drain(..2);
+    }
     let Some(first) = raw.first().map(String::as_str) else {
         eprintln!("{}", usage_line_hint(MAIN_USAGE));
         std::process::exit(2);
@@ -1186,9 +1285,19 @@ fn main() {
         "hook" => run_hook_cmd(&raw[1..]),
         "droid-mode" => run_droid_mode_cmd(&raw[1..]),
         "metrics" if raw.len() == 1 => {
-            println!("{}", prometheus_core::metrics::totals());
+            println!("{}", metrics::totals(None));
             0
         }
+        "metrics" if raw.len() == 3 && raw[1] == "--since" => match metrics::parse_window(&raw[2]) {
+            Some(window) => {
+                println!("{}", metrics::totals(Some(window)));
+                0
+            }
+            None => {
+                eprintln!("prometheus-kit metrics: --since expects <N>m, <N>h or <N>d");
+                2
+            }
+        },
         "metrics" if matches!(raw.as_slice(), [_, flag] if flag == "-h" || flag == "--help") => {
             println!("{METRICS_USAGE}");
             0

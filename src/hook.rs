@@ -338,6 +338,7 @@ fn pure_calls_ambient() -> AmbientFacts {
         other_host_markers_present: false,
         devin_project_dir: None,
         rewrite_disabled: false,
+        rewrite_host: None,
         rtk_coexist: None,
         rtk_config_active: std::collections::BTreeMap::new(),
         xdg_runtime_dir: None,
@@ -737,6 +738,9 @@ pub struct AmbientFacts {
     pub devin_project_dir: Option<PathBuf>,
     /// `PROMETHEUS_KIT_NO_REWRITE=1`.
     pub rewrite_disabled: bool,
+    /// Host whose event is being decided; rewritten commands carry it as
+    /// `--via <host>` so their metrics rows keep the host.
+    pub rewrite_host: Option<HookHost>,
     /// Raw `PROMETHEUS_KIT_RTK_COEXIST` value, when set.
     pub rtk_coexist: Option<String>,
     /// RTK-hook presence per host name, scanned once from host configuration
@@ -780,6 +784,7 @@ impl AmbientFacts {
             rewrite_disabled: crate::hook_rewrite::rewrite_disabled_from(
                 std::env::var_os("PROMETHEUS_KIT_NO_REWRITE").as_deref(),
             ),
+            rewrite_host: None,
             rtk_coexist: std::env::var("PROMETHEUS_KIT_RTK_COEXIST").ok(),
             rtk_config_active: Default::default(),
             xdg_runtime_dir: abs_env("XDG_RUNTIME_DIR"),
@@ -1668,6 +1673,7 @@ mod tests {
             other_host_markers_present: false,
             devin_project_dir: None,
             rewrite_disabled: false,
+            rewrite_host: None,
             rtk_coexist: None,
             rtk_config_active: std::collections::BTreeMap::new(),
             xdg_runtime_dir: None,

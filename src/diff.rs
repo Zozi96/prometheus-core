@@ -18,6 +18,8 @@ const LARGE_NEW_OR_DEL_THRESHOLD: usize = 80;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffMode {
     Worktree,
+    /// Working tree against the index, as plain `git diff`.
+    Unstaged,
     Staged,
     Base(String),
     Commit(String),
@@ -30,6 +32,8 @@ pub struct DiffOptions {
     pub mode: DiffMode,
     pub paths: Vec<PathBuf>,
     pub stat_only: bool,
+    /// With `stat_only`: print git's own `--stat` when it is shorter.
+    pub native_stat: bool,
     pub symbol_filter: Option<String>,
     pub context_lines: usize,
     pub max_hunk_lines: usize,
@@ -44,6 +48,7 @@ impl Default for DiffOptions {
             mode: DiffMode::Worktree,
             paths: Vec::new(),
             stat_only: false,
+            native_stat: false,
             symbol_filter: None,
             context_lines: DEFAULT_DIFF_CONTEXT,
             max_hunk_lines: DEFAULT_DIFF_MAX_HUNK_LINES,
@@ -100,6 +105,15 @@ pub enum DiffOutput {
         /// Byte length of the raw unified diff captured from git; metrics-only.
         #[serde(skip)]
         raw_bytes: usize,
+        /// Git's own output when short enough to print as is; text-only.
+        #[serde(skip)]
+        raw_text: Option<String>,
+        #[serde(skip)]
+        stat_text: Option<String>,
+        /// Git's own text (cut to the budget, saying so) for conflicts and
+        /// merges: their combined format has no two-sided hunks to compact.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        combined: Option<String>,
         /// Content removed by symbol/stat filtering before budget trims; metrics-only.
         #[serde(skip)]
         filtered_output: bool,
@@ -285,6 +299,7 @@ fn parse_unified_diff(raw: &str, max_hunk_lines: usize) -> (Option<String>, Vec<
     let mut cur_file: Option<DiffFile> = None;
     let mut cur_hunk: Option<DiffHunk> = None;
     let mut seen_diff = false;
+    let mut old_mode = "";
 
     let flush_hunk = |cf: &mut Option<DiffFile>, ch: &mut Option<DiffHunk>| {
         if let (Some(f), Some(h)) = (cf.as_mut(), ch.take()) {
@@ -334,11 +349,19 @@ fn parse_unified_diff(raw: &str, max_hunk_lines: usize) -> (Option<String>, Vec<
                 continue;
             }
             if line.starts_with("rename from ") {
-                f.status = "renamed".to_owned();
+                f.status = f.status.replacen("modified", "renamed", 1);
+                continue;
+            }
+            if let Some(mode) = line.strip_prefix("old mode ") {
+                old_mode = mode;
+                continue;
+            }
+            if let Some(mode) = line.strip_prefix("new mode ") {
+                f.status = format!("modified, mode {old_mode} -> {mode}");
                 continue;
             }
             if let Some(rest) = line.strip_prefix("rename to ") {
-                f.status = "renamed".to_owned();
+                f.status = f.status.replacen("modified", "renamed", 1);
                 f.path = rest.trim().to_owned();
                 continue;
             }
@@ -355,8 +378,6 @@ fn parse_unified_diff(raw: &str, max_hunk_lines: usize) -> (Option<String>, Vec<
             }
             if line.starts_with("--- ")
                 || line.starts_with("index ")
-                || line.starts_with("old mode ")
-                || line.starts_with("new mode ")
                 || line.starts_with("similarity index ")
             {
                 continue;
@@ -470,9 +491,10 @@ pub fn execute_diff(opts: &DiffOptions) -> Result<DiffOutput, String> {
         .map(|p| p.to_string_lossy().to_string())
         .collect();
 
+    // Git runs in `opts.root`, so relative paths mean what they mean there.
     let raw_bytes = match &opts.mode {
         DiffMode::Worktree => {
-            let has_head = run_git(&repo_root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_ok();
+            let has_head = run_git(&opts.root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_ok();
             let mut args = vec!["diff", "--no-color", "--no-ext-diff", &ctx_flag];
             if has_head {
                 args.insert(1, "HEAD");
@@ -483,7 +505,7 @@ pub fn execute_diff(opts: &DiffOptions) -> Result<DiffOutput, String> {
                     args.push(p);
                 }
             }
-            let mut out = run_git(&repo_root, &args)?;
+            let mut out = run_git(&opts.root, &args)?;
             if !has_head {
                 let mut staged_args = vec!["diff", "--cached", "--no-color", "--no-ext-diff", &ctx_flag];
                 if !path_strs.is_empty() {
@@ -492,7 +514,7 @@ pub fn execute_diff(opts: &DiffOptions) -> Result<DiffOutput, String> {
                         staged_args.push(p);
                     }
                 }
-                if let Ok(staged) = run_git(&repo_root, &staged_args) {
+                if let Ok(staged) = run_git(&opts.root, &staged_args) {
                     if !staged.is_empty() {
                         out.extend_from_slice(&staged);
                     }
@@ -500,15 +522,18 @@ pub fn execute_diff(opts: &DiffOptions) -> Result<DiffOutput, String> {
             }
             out
         }
-        DiffMode::Staged => {
-            let mut args = vec!["diff", "--cached", "--no-color", "--no-ext-diff", &ctx_flag];
+        DiffMode::Staged | DiffMode::Unstaged => {
+            let mut args = vec!["diff", "--no-color", "--no-ext-diff", &ctx_flag];
+            if matches!(opts.mode, DiffMode::Staged) {
+                args.insert(1, "--cached");
+            }
             if !path_strs.is_empty() {
                 args.push("--");
                 for p in &path_strs {
                     args.push(p);
                 }
             }
-            run_git(&repo_root, &args)?
+            run_git(&opts.root, &args)?
         }
         DiffMode::Base(base_ref) => {
             let mut args = vec!["diff", base_ref.as_str(), "--no-color", "--no-ext-diff", &ctx_flag];
@@ -518,7 +543,7 @@ pub fn execute_diff(opts: &DiffOptions) -> Result<DiffOutput, String> {
                     args.push(p);
                 }
             }
-            run_git(&repo_root, &args)?
+            run_git(&opts.root, &args)?
         }
         DiffMode::Commit(rev) => {
             let mut args = vec![
@@ -535,13 +560,20 @@ pub fn execute_diff(opts: &DiffOptions) -> Result<DiffOutput, String> {
                     args.push(p);
                 }
             }
-            run_git(&repo_root, &args)?
+            run_git(&opts.root, &args)?
         }
         DiffMode::Status => unreachable!(),
     };
 
     let raw_text = String::from_utf8_lossy(&raw_bytes);
-    let (commit_header, parsed_files) = parse_unified_diff(&raw_text, opts.max_hunk_lines);
+    let is_combined = raw_text.lines().any(|l| {
+        l.starts_with("diff --cc ") || l.starts_with("diff --combined ") || l.starts_with("* Unmerged path ")
+    });
+    let (commit_header, parsed_files) = if is_combined {
+        (None, Vec::new())
+    } else {
+        parse_unified_diff(&raw_text, opts.max_hunk_lines)
+    };
 
     let explicit = !opts.paths.is_empty();
     let mut excluded_noise = Vec::new();
@@ -597,13 +629,39 @@ pub fn execute_diff(opts: &DiffOptions) -> Result<DiffOutput, String> {
         files.push(f);
     }
 
+    // What `git diff --stat` prints, the native form of a stat-only request.
+    let stat_text = if opts.stat_only {
+        let mut args: Vec<&str> = match &opts.mode {
+            DiffMode::Staged => vec!["diff", "--stat", "--cached"],
+            DiffMode::Base(rev) => vec!["diff", "--stat", rev],
+            DiffMode::Commit(rev) => vec!["show", "--stat", rev],
+            DiffMode::Unstaged => vec!["diff", "--stat"],
+            DiffMode::Worktree | DiffMode::Status => vec!["diff", "--stat", "HEAD"],
+        };
+        args.push("--no-color");
+        if explicit {
+            args.push("--");
+            args.extend(path_strs.iter().map(String::as_str));
+        }
+        run_git(&opts.root, &args).ok().and_then(|out| String::from_utf8(out).ok())
+    } else {
+        None
+    };
+
     let total_files = files.len();
     let total_added: usize = files.iter().map(|f| f.added).sum();
     let total_deleted: usize = files.iter().map(|f| f.deleted).sum();
 
     let out = DiffOutput::Diff {
-        raw_bytes: raw_bytes.len(),
-        filtered_output,
+        raw_bytes: stat_text.as_ref().map_or(raw_bytes.len(), String::len),
+        combined: is_combined.then(|| {
+            cut_lines(stat_text.as_deref().unwrap_or(&raw_text), opts.max_tokens)
+        }),
+        stat_text: stat_text.filter(|_| opts.native_stat),
+        raw_text: (raw_bytes.len() <= budget::byte_budget_or_max(opts.max_tokens))
+            .then(|| String::from_utf8(raw_bytes.clone()).ok())
+            .flatten(),
+        filtered_output: filtered_output || is_combined,
         commit_header,
         files,
         excluded_noise,
@@ -691,7 +749,53 @@ fn diff_trim_step(out: &mut DiffOutput) -> bool {
     }
 }
 
+/// Whole lines of `text` that fit the budget, then how many were left out.
+fn cut_lines(text: &str, max_tokens: usize) -> String {
+    let limit = budget::byte_budget_or_max(max_tokens);
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next_if(|l| out.len() + l.len() + 80 <= limit) {
+        out.push_str(line);
+    }
+    out.push_str(&format!("... (+{} lines omitted; narrow with paths or --max-tokens)\n", lines.count()));
+    out
+}
+
 pub fn render_diff_text(out: &DiffOutput, max_tokens: usize) -> String {
+    if let DiffOutput::Diff { combined: Some(text), .. } = out {
+        return text.clone();
+    }
+    let rendered = render_diff_compacted(out, max_tokens);
+    match out {
+        DiffOutput::Diff { stat_text: Some(stat), .. }
+            if !stat.is_empty() && stat.len() < rendered.len() =>
+        {
+            stat.clone()
+        }
+        // Nothing was filtered or summarized, so git's text says the same.
+        DiffOutput::Diff {
+            raw_text: Some(raw),
+            filtered_output: false,
+            excluded_noise,
+            files,
+            ..
+        } if !raw.is_empty()
+            && raw.len() < rendered.len()
+            && excluded_noise.is_empty()
+            && !files.iter().any(|f| {
+                f.summary_note.is_some() || f.hunks.iter().any(|h| h.omitted_lines > 0)
+            }) =>
+        {
+            raw.clone()
+        }
+        _ => rendered,
+    }
+}
+
+fn render_diff_compacted(out: &DiffOutput, max_tokens: usize) -> String {
     if max_tokens == 0 {
         return render_diff_text_inner(out);
     }
@@ -929,6 +1033,9 @@ mod tests {
         }
         DiffOutput::Diff {
             raw_bytes: 0,
+            raw_text: None,
+            stat_text: None,
+            combined: None,
             filtered_output: false,
             commit_header: None,
             files: vec![

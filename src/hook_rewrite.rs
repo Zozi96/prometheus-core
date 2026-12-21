@@ -810,6 +810,8 @@ fn rewrite_git_inner(
 
             if staged {
                 parts.push("--staged".to_owned());
+            } else if base_ref.is_none() {
+                parts.push("--unstaged".to_owned());
             }
             if stat {
                 parts.push("--stat".to_owned());
@@ -952,7 +954,8 @@ fn rewrite_rg(tokens: &[ShellToken], kit_bin: &str) -> Option<String> {
         i += 1;
     }
 
-    if positionals.is_empty() {
+    let pattern = positionals.first()?;
+    if pattern.is_empty() || (word_regexp && !is_plain_word(pattern)) {
         return None;
     }
 
@@ -983,7 +986,6 @@ fn rewrite_rg(tokens: &[ShellToken], kit_bin: &str) -> Option<String> {
         parts.push("--type".to_owned());
         parts.push(try_shell_quote(&t)?);
     }
-    parts.push("--symbols".to_owned());
     parts.push("--".to_owned());
     for pos in positionals {
         parts.push(try_shell_quote(&pos)?);
@@ -1111,6 +1113,105 @@ fn rewrite_file_dump(cmd0: &str, tokens: &[ShellToken], kit_bin: &str) -> Option
     }
 }
 
+/// `-w` and `search -w` agree on whole words; next to punctuation they do not.
+fn is_plain_word(pattern: &str) -> bool {
+    pattern.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A `grep` pattern in the syntax `search` uses, or `None` when the two could
+/// match differently. Basic patterns swap the meaning of `\\|` and `|` (also of
+/// `( ) { } + ?`); passing one through unchanged reports false absences.
+fn grep_pattern(pattern: &str, extended: bool) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    // Start of the pattern, a group or an alternative: `^` anchors there and a
+    // repetition has nothing to repeat.
+    let mut at_start = true;
+    // `a+?` repeats twice in `grep` and is a lazy `a+` in Rust.
+    let mut after_repeat = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let mut op = None;
+        match c {
+            '\\' => {
+                i += 1;
+                let e = *chars.get(i)?;
+                match e {
+                    '|' | '(' | ')' | '{' | '}' | '+' | '?' if !extended => op = Some(e),
+                    '.' | '*' | '[' | ']' | '^' | '$' | '\\' | '|' | '(' | ')' | '{' | '}' | '+'
+                    | '?' | 'w' | 'W' | 's' | 'S' | 'b' | 'B' => out.extend(['\\', e]),
+                    '"' | '\'' | '/' | '-' => out.push(e),
+                    _ => return None,
+                }
+            }
+            '|' | '(' | ')' | '{' | '}' | '+' | '?' if extended => op = Some(c),
+            '|' | '(' | ')' | '{' | '}' | '+' | '?' => out.extend(['\\', c]),
+            '*' if at_start || after_repeat => return None,
+            '^' if !at_start => return None,
+            '^' => {
+                out.push('^');
+                i += 1;
+                continue;
+            }
+            '$' => {
+                let ends = match chars.get(i + 1) {
+                    None => true,
+                    Some('|' | ')') => extended,
+                    Some('\\') => !extended && matches!(chars.get(i + 2), Some('|' | ')')),
+                    _ => false,
+                };
+                if !ends {
+                    return None;
+                }
+                out.push('$');
+            }
+            '[' => {
+                // `]` first in the set is a member; escapes and nested sets
+                // mean different things in the two syntaxes.
+                let from = i;
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    i += 1;
+                }
+                if chars.get(i) == Some(&']') {
+                    return None;
+                }
+                while *chars.get(i)? != ']' {
+                    if chars[i] == '[' && chars.get(i + 1) == Some(&':') {
+                        i += 2;
+                        while *chars.get(i)? != ':' {
+                            i += 1;
+                        }
+                        i += 1;
+                        if chars.get(i) != Some(&']') {
+                            return None;
+                        }
+                    } else if matches!(chars[i], '[' | '\\' | '&' | '~')
+                        || (chars[i] == '-' && chars.get(i + 1) == Some(&'-'))
+                    {
+                        return None;
+                    }
+                    i += 1;
+                }
+                out.extend(&chars[from..=i]);
+            }
+            _ => out.push(c),
+        }
+        if let Some(op) = op {
+            if (at_start || after_repeat) && matches!(op, '{' | '+' | '?') {
+                return None;
+            }
+            out.push(op);
+        }
+        after_repeat = matches!(op, Some('+' | '?' | '}')) || c == '*';
+        at_start = matches!(op, Some('|' | '('));
+        i += 1;
+    }
+    regex::Regex::new(&out).ok()?;
+    Some(out)
+}
+
 /// `grep` over files or directories → `search` (#75), with or without
 /// `rtk` active (`rtk` leaves `grep` raw; ADR-0013 D7). Only flags whose
 /// meaning `search` reproduces are supported; inverting, counting,
@@ -1215,8 +1316,6 @@ fn rewrite_grep(tokens: &[ShellToken], kit_bin: &str) -> Option<String> {
         }
         i += 1;
     }
-    let _ = extended; // `search` patterns are regexes, like `grep -E`.
-
     let pattern = match pattern {
         Some(p) => p,
         None => {
@@ -1232,6 +1331,14 @@ fn rewrite_grep(tokens: &[ShellToken], kit_bin: &str) -> Option<String> {
     if positionals.is_empty() {
         return None;
     }
+    if pattern.is_empty() || (word_regexp && !is_plain_word(&pattern)) {
+        return None;
+    }
+    let pattern = if fixed_strings {
+        pattern
+    } else {
+        grep_pattern(&pattern, extended)?
+    };
 
     let mut parts = vec![kit_bin.to_owned(), "search".to_owned()];
     if ignore_case {
@@ -1250,7 +1357,6 @@ fn rewrite_grep(tokens: &[ShellToken], kit_bin: &str) -> Option<String> {
         parts.push("--glob".to_owned());
         parts.push(try_shell_quote(&g)?);
     }
-    parts.push("--symbols".to_owned());
     parts.push("--".to_owned());
     parts.push(try_shell_quote(&pattern)?);
     for pos in positionals {
@@ -1492,6 +1598,203 @@ pub fn rewrite_command_str(
     }
 }
 
+/// One top-level command of a compound line: its byte range and the operator
+/// that follows it (`""` at the end).
+struct Segment {
+    start: usize,
+    end: usize,
+    next_op: &'static str,
+}
+
+/// Split a compound command at top-level `&&`, `||`, `;` and newlines. `None`
+/// when the line holds syntax that could change what a segment means
+/// (substitutions, heredocs, groups, background jobs): it then runs untouched.
+fn split_compound(command: &str) -> Option<Vec<Segment>> {
+    if ["`", "$(", "$'", "$\"", "$?", "${", "<<", "<(", ">(", "\r", "\0", "PIPESTATUS", "pipestatus"]
+        .iter()
+        .any(|s| command.contains(s))
+    {
+        return None;
+    }
+    let b = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let op = match b[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'\'' => {
+                i += 2 + b[i + 1..].iter().position(|&c| c == b'\'')?;
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while *b.get(i)? != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                continue;
+            }
+            b'#' if i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|') => {
+                // A comment hides operators up to the end of its line. The `#`
+                // stays inside the segment, which `rewrite_segment` then skips.
+                i += b[i..].iter().position(|&c| c == b'\n').unwrap_or(b.len() - i);
+                continue;
+            }
+            b'(' | b')' => return None,
+            b'&' if b.get(i + 1) == Some(&b'&') => "&&",
+            // `2>&1` and `&>file` are redirects, not background jobs.
+            b'&' if (i > 0 && matches!(b[i - 1], b'>' | b'<')) || b.get(i + 1) == Some(&b'>') => {
+                i += 1;
+                continue;
+            }
+            b'&' => return None,
+            b'|' if b.get(i + 1) == Some(&b'|') => "||",
+            b'|' if b.get(i + 1) == Some(&b'&') => return None,
+            b';' if b.get(i + 1) == Some(&b';') => return None,
+            b';' => ";",
+            b'\n' => "\n",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        segments.push(Segment { start, end: i, next_op: op });
+        i += op.len();
+        start = i;
+    }
+    segments.push(Segment { start, end: b.len(), next_op: "" });
+    Some(segments)
+}
+
+/// First words that open a shell construct or change how later commands run.
+fn blocks_compound(word: &str) -> bool {
+    matches!(
+        word,
+        "for" | "while" | "until" | "if" | "case" | "select" | "function" | "do" | "then"
+            | "else" | "elif" | "fi" | "done" | "esac" | "{" | "}" | "coproc" | "set" | "setopt"
+            | "unsetopt" | "shopt" | "exec" | "trap" | "alias" | "unalias" | "eval" | "[["
+    )
+}
+
+/// Every command `command` runs, pipeline stages included, as written: what a
+/// host must still allow before it may run the rewritten line instead. `None`
+/// when the line cannot be split with certainty.
+pub(crate) fn command_parts(command: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for seg in split_compound(command)? {
+        let text = &command[seg.start..seg.end];
+        let (mut quote, mut from, mut skip) = (None, 0usize, false);
+        for (i, c) in text.char_indices().chain([(text.len(), '|')]) {
+            match (quote, c) {
+                _ if skip => skip = false,
+                (None | Some('"'), '\\') => skip = true,
+                (Some(q), _) if q == c && i < text.len() => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '|') => {
+                    let part = text[from..i].trim();
+                    let part = part.strip_suffix(" 2>&1").unwrap_or(part).trim_end();
+                    if !part.is_empty() {
+                        parts.push(part.to_owned());
+                    }
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Rewrite the eligible commands of a compound line in place; every other byte
+/// stays as written. A search is left alone when `&&` or `||` reads its status
+/// (`search` exits 0 without matches), and so is anything before `||`.
+fn rewrite_compound_str(command: &str, kit_bin: &str, event_cwd: Option<&Path>) -> Option<String> {
+    let segments = split_compound(command)?;
+    if segments.len() < 2 {
+        return None;
+    }
+    let mut cwd = event_cwd.map(Path::to_path_buf);
+    let mut out = String::with_capacity(command.len() + 128);
+    let mut copied = 0usize;
+    let mut changed = false;
+    let mut prev_op = "";
+    for seg in &segments {
+        let raw = &command[seg.start..seg.end];
+        let text = raw.trim_matches([' ', '\t']);
+        if text.is_empty() {
+            // A line break after `&&` or `||`: that operator still applies.
+            continue;
+        }
+        if text.ends_with('|') {
+            // The pipeline goes on in the next line, which reads its input.
+            return None;
+        }
+        let tokens = shell_split(text)?;
+        if tokens
+            .iter()
+            .any(|t| !crate::hook::command_token_denied(&t.value).is_empty())
+        {
+            return None;
+        }
+        let first = tokens.first().map_or("", |t| t.value.as_str());
+        if blocks_compound(first) || tokens.iter().any(|t| t.value == "[[") {
+            return None;
+        }
+        if matches!(first, "cd" | "chdir" | "pushd" | "popd" | "builtin" | "command" | "source" | ".") {
+            // Only an unconditional `cd` to a literal, existing directory
+            // leaves a known one.
+            cwd = match (&tokens[..], prev_op) {
+                ([_, dir], "" | ";" | "\n")
+                    if first == "cd"
+                        && seg.next_op != "||"
+                        && !dir.has_expansion
+                        && !dir.value.starts_with('-') =>
+                {
+                    let dir = PathBuf::from(&dir.value);
+                    if dir.is_absolute() {
+                        Some(dir)
+                    } else {
+                        cwd.map(|c| c.join(dir))
+                    }
+                }
+                _ => None,
+            }
+            .filter(|dir| dir.is_dir());
+            prev_op = seg.next_op;
+            continue;
+        }
+        if tokens.iter().any(|t| t.value == "cd") {
+            // `X=1 cd dir`, `! cd dir`: it may have moved.
+            cwd = None;
+        }
+        let faithful = match (basename_lower(first).as_str(), seg.next_op) {
+            (_, "||") | ("grep" | "rg", "&&") => false,
+            // The pipe's status is that of `head`/`tail`, not the runner's.
+            (_, "&&") if truncated_runner(text).is_some() => false,
+            // `git diff <word>` is a path or a revision depending on the directory.
+            ("git", _) => cwd.is_some(),
+            _ => true,
+        };
+        // A word starting with `#` may be a comment, not an argument.
+        if faithful && !tokens.iter().any(|t| t.value.starts_with('#')) {
+            if let Some(new) = rewrite_command_str(text, kit_bin, false, cwd.as_deref()) {
+                let at = seg.start + (raw.len() - raw.trim_start_matches([' ', '\t']).len());
+                out.push_str(&command[copied..at]);
+                out.push_str(&new);
+                copied = at + text.len();
+                changed = true;
+            }
+        }
+        prev_op = seg.next_op;
+    }
+    out.push_str(&command[copied..]);
+    changed.then_some(out)
+}
+
 /// Interception capability tier for shell commands (ADR-0014).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellPolicyTier {
@@ -1553,22 +1856,34 @@ pub fn evaluate_shell_policy(
     let Some((command_key, command)) = extract_shell_command(tool_input) else {
         return ShellAction::Pass;
     };
-    let Some(kit_bin) = kit_bin_quoted(ambient) else {
+    let Some(mut kit_bin) = kit_bin_quoted(ambient) else {
         return ShellAction::Pass;
     };
-    let Some(rewritten) = rewrite_command_str(command, &kit_bin, rtk_active, event_cwd) else {
+    let transparent = tier == ShellPolicyTier::Rewrite;
+    if let (true, Some(host)) = (transparent, ambient.rewrite_host) {
+        kit_bin = format!("{kit_bin} --via {}", host.name());
+    }
+    let rewritten = rewrite_command_str(command, &kit_bin, rtk_active, event_cwd).or_else(|| {
+        // Compound lines are never worth a denial, and `rtk` rewrites them itself.
+        if transparent && !rtk_active {
+            rewrite_compound_str(command, &kit_bin, event_cwd)
+        } else {
+            None
+        }
+    });
+    let Some(rewritten) = rewritten else {
         return ShellAction::Pass;
     };
-    let rewritten_len = rewritten.len();
     match tier {
         ShellPolicyTier::Rewrite => ShellAction::Rewrite {
             command_key: command_key.to_owned(),
             rewritten,
             raw_bytes: command.len(),
+            // Counts the rewrite; the kit command it runs records the bytes.
             metrics: vec![crate::metrics::MetricRecord {
                 rule: crate::metrics::Rule::ShellRewrite,
-                raw_bytes: command.len(),
-                emitted_bytes: rewritten_len,
+                raw_bytes: 0,
+                emitted_bytes: 0,
             }],
         },
         ShellPolicyTier::DenyOnce => {
@@ -1594,6 +1909,7 @@ mod tests {
             other_host_markers_present: false,
             devin_project_dir: None,
             rewrite_disabled: false,
+            rewrite_host: None,
             rtk_coexist: None,
             rtk_config_active: std::collections::BTreeMap::new(),
             xdg_runtime_dir: None,
@@ -1703,7 +2019,7 @@ mod tests {
             );
             assert_eq!(
                 Some(format!(
-                    "{KIT} search -i -F --symbols -- {} {}",
+                    "{KIT} search -i -F -- {} {}",
                     q("needle"),
                     q("src/")
                 )),
@@ -1712,7 +2028,7 @@ mod tests {
             );
             assert_eq!(
                 Some(format!(
-                    "{KIT} search --symbols -- {} {} {}",
+                    "{KIT} search -- {} {} {}",
                     q("needle"),
                     q("src/a.py"),
                     q("src/b.py")
@@ -1913,7 +2229,7 @@ mod tests {
         );
         assert_eq!(
             Some(format!(
-                "{KIT} search -i --files-only --glob {} --type {} --symbols -- {} {}",
+                "{KIT} search -i --files-only --glob {} --type {} -- {} {}",
                 q("src/foo.cs"),
                 q("cs"),
                 q("LinkActivePerks"),
@@ -1929,7 +2245,7 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(
             Some(format!(
-                "{KIT} search -i --files-only --glob '*.cs' --type 'cs' --symbols -- 'LinkActivePerks' 'src/'"
+                "{KIT} search -i --files-only --glob '*.cs' --type 'cs' -- 'LinkActivePerks' 'src/'"
             )),
             rewrite_command_str(
                 "rg -i -l -g '*.cs' -t cs LinkActivePerks src/",
@@ -2523,6 +2839,133 @@ mod tests {
         ] {
             assert_eq!(None, rewrite_command_str(cmd, KIT, false, None), "cmd={cmd}");
             assert_eq!(None, rewrite_command_str(cmd, KIT, true, None), "rtk cmd={cmd}");
+        }
+    }
+
+    #[test]
+    fn grep_patterns_keep_their_meaning_or_are_refused() {
+        for (basic, want) in [
+            (r"foo\|bar", "foo|bar"),
+            ("Member()", r"Member\(\)"),
+            ("a+b?", r"a\+b\?"),
+            (r"^import x\|^def _y", "^import x|^def _y"),
+            (r"\(a\)\{2\}$", "(a){2}$"),
+            (r"a\.b[[:space:]]*c[^x-z]", r"a\.b[[:space:]]*c[^x-z]"),
+            ("a|b {", r"a\|b \{"),
+        ] {
+            assert_eq!(grep_pattern(basic, false).as_deref(), Some(want), "{basic}");
+        }
+        assert_eq!(grep_pattern(r"foo|b\(r$|^x", true).as_deref(), Some(r"foo|b\(r$|^x"));
+        for (pattern, extended) in [
+            ("*a", false), ("a^b", false), ("a$b", false), (r"\(a\)\1", false), (r"\d", false),
+            (r"[a\]b]", false), ("[]a]", false), ("[a", false), (r"a\", false), (r"\<a", false),
+            ("a+?", true), ("a*?", true), ("a**", false), (r"a\{2\}*", false),
+            ("a|*b", true), ("(a", true), ("+a", true), ("{", true),
+        ] {
+            assert_eq!(grep_pattern(pattern, extended), None, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn grep_word_and_empty_patterns_are_refused_when_the_engines_differ() {
+        for cmd in ["grep -w 'x()' f", "grep -Fw -e '--bar' f", "rg -w 'a.b' f", "grep '' f", "rg '' f"] {
+            assert_eq!(None, rewrite_command_str(cmd, KIT, false, None), "{cmd}");
+        }
+        assert!(rewrite_command_str("grep -w foo_1 f", KIT, false, None).is_some());
+    }
+
+    #[test]
+    fn command_parts_lists_every_command_as_written() {
+        for (cmd, want) in [
+            ("cat f.txt", vec!["cat f.txt"]),
+            ("cd a && cat 'b|c' ; pytest -q 2>&1 | tail -3", vec!["cd a", "cat 'b|c'", "pytest -q", "tail -3"]),
+        ] {
+            assert_eq!(command_parts(cmd).unwrap(), want, "{cmd}");
+        }
+        for cmd in ["echo $(date)", "cd /tmp && pytest -k ${X}", "cd /tmp && grep 'x<<y' f"] {
+            assert_eq!(command_parts(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn compound_lines_rewrite_only_the_eligible_commands() {
+        let rw = |cmd: &str| rewrite_compound_str(cmd, "KIT", Some(Path::new("/work")));
+        for (cmd, want) in [
+            ("cat a.txt; echo hi", "KIT slice 'a.txt:1-' --no-line-numbers; echo hi"),
+            (
+                "echo one && sed -n '1,5p' a.rs && echo two",
+                "echo one && KIT slice 'a.rs:1-5' --no-line-numbers && echo two",
+            ),
+            (
+                "ls\n# note; cat x\nhead -5 a.txt\n",
+                "ls\n# note; cat x\nKIT slice 'a.txt:1-5' --no-line-numbers\n",
+            ),
+            (
+                "cd sub && cat a.txt; pytest -q 2>&1 | tail -3",
+                "cd sub && KIT slice 'a.txt:1-' --no-line-numbers; KIT compact --mode test --keep-log -- pytest -q",
+            ),
+            ("echo 'x; cat a' ; cat b", "echo 'x; cat a' ; KIT slice 'b:1-' --no-line-numbers"),
+            ("make 2>&1; cat b", "make 2>&1; KIT slice 'b:1-' --no-line-numbers"),
+            ("true || cat b", "true || KIT slice 'b:1-' --no-line-numbers"),
+        ] {
+            assert_eq!(rw(cmd).as_deref(), Some(want), "{cmd}");
+        }
+        let grep = rw("grep -n foo a.txt; ls").expect("nothing reads this status");
+        assert!(grep.starts_with("KIT search ") && grep.ends_with("; ls"), "{grep}");
+    }
+
+    #[test]
+    fn compound_lines_with_unsafe_shapes_stay_untouched() {
+        for cmd in [
+            "ls; echo done",
+            "for f in a b; do cat x; done",
+            "if true; then cat x; fi",
+            "set -e; cat x",
+            "cat x; echo $?",
+            "cat x; test ${?} = 0",
+            "tsc | tail -3; echo ${PIPESTATUS[0]}",
+            "pytest -q 2>&1 | tail -3 && echo next",
+            "[[ $r == a || tsc == $r ]]; echo hi",
+            "! [[ $r == a || tsc == $r ]]; echo hi",
+            "X=1 cd /; git diff main",
+            "echo ${x:-a; cat b ; c}",
+            "cd missing-directory; git diff main",
+            "builtin cd /; git diff main",
+            "cd / || true; git diff main",
+            "cat x; echo $(date)",
+            "cat x; echo `date`",
+            "cat <<EOF\nhi\nEOF\ncat x",
+            "(cd a; cat x)",
+            "sleep 1 & cat x",
+            "cat x; cat .env",
+            "cd ~/.ssh; cat config",
+            "grep foo a.txt && echo found",
+            "grep foo a.txt || echo missing",
+            "cat x || echo missing",
+            "cat a |\nrg foo",
+            "cat a |& cat; cat b",
+            "cat a\\\n; ls",
+            "echo 'unclosed; cat x",
+            "cat x # note\nls",
+            "git diff # note\nls",
+            "cat x > out; ls",
+        ] {
+            assert_eq!(rewrite_compound_str(cmd, "KIT", Some(Path::new("/work"))), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn compound_git_diff_needs_a_known_directory() {
+        let rw = |cmd: &str| rewrite_compound_str(cmd, "KIT", Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        assert!(rw("cd src; git diff main").is_some());
+        for cmd in [
+            "cd $DIR; git diff main",
+            "cd -; git diff main",
+            "true && cd sub; git diff main",
+            "true &&\ncd sub; git diff main",
+            "pushd sub; git diff main",
+        ] {
+            assert_eq!(rw(cmd), None, "{cmd}");
         }
     }
 

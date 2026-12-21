@@ -41,22 +41,27 @@ fingerprint with `git add -A` and `git write-tree` across randomized trees.
 ## Maintainer metrics
 
 `prometheus-kit metrics` prints lifetime totals aggregated from
-`~/.agents/prometheus/metrics/savings.jsonl` as `{"by_host": ..., "by_rule": ...}`
-(`--help` for usage). Each row stores only an epoch timestamp, a fixed host
-(`claude`, `cursor`, `devin`, `droid`, `muse`, `standalone`), a fixed rule id,
-and two byte counts — never session ids, paths, commands, or content. Hook
-hosts come from the hook name; CLI commands classify only from the presence
+`~/.agents/prometheus/metrics/savings.jsonl` as `by_host`, `by_rule`,
+`by_host_rule`, and `rewritten` (kit commands that replaced a native one).
+`--since <N>m|h|d` keeps only recent rows. Each row stores only an epoch
+timestamp, a fixed host name, a fixed rule id, two byte counts, and whether
+the hook rewrote the command — never session ids, paths, commands, or content. Hook
+hosts come from the hook name, which rewritten commands carry as
+`--via <host>`; other CLI commands classify only from the presence
 of known nonempty host markers (`CURSOR_PROJECT_DIR`, `DEVIN_PROJECT_DIR`,
-`CLAUDECODE`, `FACTORY_DROID_SESSION_ID`, `MUSE_SESSION_ID`), and zero or
+`CLAUDECODE`, `FACTORY_SESSION_ID`, `MUSE_SESSION_ID`, ...), and zero or
 multiple distinct markers report `standalone`.
 
-What counts: shell command rewrites (original command bytes → replacement
-bytes), large-read advisories and reread warnings (zero raw bytes → warning
+What counts: shell command rewrites (a count with zero bytes, because the
+kit command that runs records them; older rows held command lengths and their
+bytes are ignored), large-read advisories and reread warnings (zero raw bytes → warning
 length), reread denials (estimated read bytes → denial message length),
 allowed retries (zero raw bytes → the same estimate, cancelling the denial's
 credit), and at most one row per `compact`, `outline`, `slice`, `search`,
-`diff`, or `map` invocation whose output size changed or was clipped —
-`compact` counts every compaction including render overhead. For command
+`diff`, or `map` invocation that was rewritten by the hook or whose output
+size changed or was clipped — `search` compares with what `grep -n` prints,
+`compact` counts every compaction including render overhead; a rewritten
+`<runner> | tail -N` claims no saving, because its native size is unknown. For command
 rows `raw_bytes` minus `emitted_bytes` is the measured saving; warning rows
 add bytes, so only compare deltas within a single `rule_id` — the reread
 guard's net is `reread-denial` and `allowed-retry` taken together. For

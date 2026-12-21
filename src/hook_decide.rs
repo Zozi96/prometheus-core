@@ -128,7 +128,12 @@ impl Host {
                 ask: true,
                 deliver_context: false,
             },
-            Self::Opencode | Self::Grok => Capabilities {
+            Self::Opencode => Capabilities {
+                rewrite: true,
+                ask: false,
+                deliver_context: false,
+            },
+            Self::Grok => Capabilities {
                 rewrite: false,
                 ask: false,
                 deliver_context: false,
@@ -154,6 +159,10 @@ impl Host {
 
     /// Run one raw event through this host's adapter and `decide`.
     pub fn run(self, raw: &[u8], ambient: &AmbientFacts) -> Value {
+        let ambient = &AmbientFacts {
+            rewrite_host: Some(self),
+            ..ambient.clone()
+        };
         let caps = self.capabilities();
         let metrics_host = Some(self.metrics_host());
         match self {
@@ -836,9 +845,9 @@ impl HostAdapter for OpenCodeAdapter {
             shell_cwd: None,
             root: None,
             secret_reason: String::new(),
-            // OpenCode never evaluates shell rewrite/deny-once; its only
-            // shell handling is the secret token scan inside its secret
-            // check during this normalization.
+            // Filled below only for the plugin's `execute.before` event.
+            // The permission event stays a pure secret check: it already
+            // sees the rewritten command and cannot replace it.
             shell_input: None,
             tool_name: tool_name(&event).to_string(),
             rtk_active: false,
@@ -852,12 +861,25 @@ impl HostAdapter for OpenCodeAdapter {
             Err(()) => return Err(opencode_deny_reply(SYMLINK_BLOCK_REASON)),
         };
         normalized.secret_reason = opencode_secret_denial(&event, root.as_deref(), ambient);
+        if get(&event, "rewrite") == Some(&Value::Bool(true)) {
+            normalized.shell_input = get(&event, "tool_input").and_then(Value::as_object).cloned();
+            normalized.shell_cwd = root;
+        }
         Ok(normalized)
     }
 
-    fn reply(&self, decision: &Decision, _normalized: &NormalizedEvent) -> Value {
+    fn reply(&self, decision: &Decision, normalized: &NormalizedEvent) -> Value {
         match decision {
             Decision::Block { reason } => opencode_deny_reply(reason),
+            // OpenCode checks permissions on the rewritten line only, so the
+            // plugin first asks about the commands it replaces.
+            Decision::RewriteShell { command_key, rewritten } => {
+                let original = normalized.shell_input.as_ref().map(|m| as_str(m.get(command_key)));
+                match original.and_then(crate::hook_rewrite::command_parts) {
+                    Some(parts) => json!({ "command": rewritten, "replaces": parts }),
+                    None => json!({}),
+                }
+            }
             _ => json!({}),
         }
     }
@@ -1191,6 +1213,7 @@ mod tests {
             other_host_markers_present: false,
             devin_project_dir: None,
             rewrite_disabled: false,
+            rewrite_host: None,
             rtk_coexist: Some("0".to_string()),
             rtk_config_active: Default::default(),
             xdg_runtime_dir: None,

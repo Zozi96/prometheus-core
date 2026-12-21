@@ -842,6 +842,7 @@ impl MetricsHome {
             .env_remove("DEVIN_PROJECT_DIR")
             .env_remove("CLAUDECODE")
             .env_remove("FACTORY_DROID_SESSION_ID")
+            .env_remove("FACTORY_SESSION_ID")
             .env_remove("MUSE_SESSION_ID")
             .env_remove("GROK_SESSION_ID")
             .env_remove("HERMES_SESSION_ID")
@@ -1003,11 +1004,9 @@ fn metrics_records_shell_rewrite_for_rewrite_hosts() {
     for host in ["claude", "cursor", "devin", "droid", "muse"] {
         let row = find_row(&rows, host, "shell-rewrite");
         assert_metric_row_keys(row);
-        assert_eq!(
-            row["raw_bytes"].as_u64().unwrap(),
-            REWRITE_COMMAND.len() as u64
-        );
-        assert!(row["emitted_bytes"].as_u64().unwrap() > 0);
+        // The row only counts the rewrite; the kit command records the bytes.
+        assert_eq!(row["raw_bytes"].as_u64(), Some(0));
+        assert_eq!(row["emitted_bytes"].as_u64(), Some(0));
         assert!(row["timestamp"].as_u64().unwrap() > 0);
     }
 
@@ -1327,10 +1326,13 @@ fn metrics_records_each_clipped_output_command() {
     assert_eq!(slice.status.code(), Some(0));
     let slice_stdout = slice.stdout.len();
 
-    // search: raw is the matching raw line only; the large nonmatching
-    // regions around it must not be charged.
+    // search: raw is the matching line as `grep -n` prints it; the large
+    // nonmatching regions around it must not be charged.
     let match_line = format!("{}NEEDLE{}", "a".repeat(200), "b".repeat(200));
-    let expected_search_raw = match_line.len() + 1;
+    let expected_search_raw = work.join("srch").join("haystack.txt").to_string_lossy().len()
+        + ":301:".len()
+        + match_line.len()
+        + 1;
     let mut hay = String::new();
     for _ in 0..300 {
         hay.push_str("nothing to see here\n");
@@ -1635,8 +1637,225 @@ fn metrics_totals_skips_malformed_non_utf8_row() {
     // The malformed line must be skipped, not stop the scan: both valid rows count.
     assert_eq!(parsed["by_rule"]["compact"]["count"], 1, "{parsed}");
     assert_eq!(parsed["by_rule"]["shell-rewrite"]["count"], 1, "{parsed}");
-    assert_eq!(parsed["by_rule"]["shell-rewrite"]["raw_bytes"], 10, "{parsed}");
+    // Legacy rows held command lengths: counted, never summed as savings.
+    assert_eq!(parsed["by_rule"]["shell-rewrite"]["raw_bytes"], 0, "{parsed}");
     assert_eq!(parsed["by_host"]["claude"]["count"], 1, "{parsed}");
+}
+
+/// Run a rewritten command line through a shell inside the test home.
+#[cfg(unix)]
+fn run_line(home: &MetricsHome, line: &str) -> Output {
+    let mut cmd = home.command(&[]);
+    let env: Vec<_> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned())))
+        .collect();
+    cmd = Command::new("sh");
+    for (key, value) in env {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    cmd.args(["-c", line]).current_dir(&home.repo).output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn compound_rewrite_runs_like_the_original_and_attributes_bytes_to_the_host() {
+    let home = MetricsHome::new("compound");
+    fs::write(home.repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    fs::write(home.repo.join("empty.txt"), "").unwrap();
+    let original = "echo start && cat empty.txt && sed -n '9,12p' a.txt && cat a.txt; echo end";
+    let ev = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash",
+        "tool_input": {"command": original},
+        "cwd": home.repo.to_str().unwrap(), "session_id": "s-compound",
+    });
+    let reply: Value = serde_json::from_slice(&home.hook("claude", &ev).stdout).unwrap();
+    let rewritten = reply["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap();
+    assert_eq!(rewritten.matches(" --via claude slice ").count(), 3, "{rewritten}");
+    let (before, after) = (run_line(&home, original), run_line(&home, rewritten));
+    assert_eq!(before.stdout, after.stdout);
+    assert_eq!(before.status.code(), after.status.code());
+
+    let parsed: Value = serde_json::from_slice(&home.metrics().stdout).unwrap();
+    assert_eq!(parsed["by_host_rule"]["claude"]["slice"]["raw_bytes"], 14, "{parsed}");
+    assert_eq!(parsed["rewritten"]["emitted_bytes"], 14, "{parsed}");
+}
+
+#[test]
+fn opencode_rewrites_only_when_the_plugin_asks() {
+    let home = MetricsHome::new("oc_rewrite");
+    let event = |command: &str, rewrite: bool| {
+        serde_json::json!({
+            "event_name": "PreToolUse", "tool_name": "shell",
+            "tool_input": {"command": command}, "rewrite": rewrite,
+            "cwd": home.repo.to_str().unwrap(), "session_id": "s-oc",
+        })
+    };
+    let reply = |ev: &Value| -> Value {
+        serde_json::from_slice(&home.hook("opencode", ev).stdout).unwrap()
+    };
+    let rewritten = reply(&event("cat a.txt", true));
+    assert!(rewritten["command"].as_str().unwrap().contains(" --via opencode slice "));
+    assert_eq!(rewritten["replaces"], serde_json::json!(["cat a.txt"]));
+    assert_eq!(reply(&event("cd /tmp && pytest -k ${X}", true)), serde_json::json!({}));
+    assert_eq!(reply(&event("cat a.txt", false)), serde_json::json!({}));
+    assert_eq!(reply(&event("cat .env", true))["decision"], "deny");
+}
+
+#[test]
+fn metrics_since_keeps_recent_rows_and_rejects_bad_windows() {
+    let home = MetricsHome::new("since");
+    let out = home.command(&["--via", "omp", "search", "x", "."]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let now = home.rows()[0]["timestamp"].as_u64().unwrap();
+    let old = format!(
+        "{{\"timestamp\":{},\"host\":\"omp\",\"rule_id\":\"slice\",\"raw_bytes\":9,\"emitted_bytes\":3}}\n",
+        now - 3 * 86400
+    );
+    let mut text = fs::read_to_string(home.metrics_file()).unwrap();
+    text.push_str(&old);
+    fs::write(home.metrics_file(), text).unwrap();
+    let count = |args: &[&str]| -> Value {
+        let out = home.command(args).output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["by_host"]["omp"]["count"].clone()
+    };
+    assert_eq!(count(&["metrics"]), 2);
+    assert_eq!(count(&["metrics", "--since", "7d"]), 2);
+    assert_eq!(count(&["metrics", "--since", "24h"]), 1);
+    for bad in ["", "7", "d", "-1d", "7w", "99999999999999999999d"] {
+        let out = home.command(&["metrics", "--since", bad]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "window={bad:?}");
+    }
+    assert_eq!(home.command(&["--via", "nobody", "metrics"]).output().unwrap().status.code(), Some(2));
+}
+
+/// Runs `cmd` as written and as the Claude hook rewrites it; `None` when the
+/// hook leaves it alone.
+#[cfg(unix)]
+fn native_and_rewritten(home: &MetricsHome, cwd: &Path, cmd: &str) -> (Output, Option<Output>) {
+    let event = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s",
+        "tool_input": {"command": cmd}, "cwd": cwd,
+    });
+    let reply = kit_stdin_env(home, &["hook", "claude"], event.to_string().as_bytes(), &[]);
+    let reply: Value = serde_json::from_slice(&reply.stdout).unwrap_or(Value::Null);
+    let shell = |line: &str| {
+        Command::new("sh")
+            .args(["-c", line])
+            .current_dir(cwd)
+            .env("HOME", &home.home)
+            .env("GIT_PAGER", "cat")
+            .output()
+            .unwrap()
+    };
+    let rewritten = reply["hookSpecificOutput"]["updatedInput"]["command"].as_str().map(shell);
+    (shell(cmd), rewritten)
+}
+
+#[cfg(unix)]
+#[test]
+fn rewritten_commands_never_hide_what_the_original_shows() {
+    let home = MetricsHome::new("faithful");
+    let dir = home.repo.as_path();
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("a.txt"), "foo one\nx() y\n--bar\naa\n").unwrap();
+    fs::write(dir.join("b.txt"), "base\n").unwrap();
+    fs::write(dir.join("sub/c.txt"), "base\n").unwrap();
+    fs::write(dir.join("bin.dat"), b"foo\0\nend\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "base"]);
+    fs::write(dir.join("b.txt"), "STAGED\n").unwrap();
+    git(&["add", "b.txt"]);
+    fs::write(dir.join("sub/c.txt"), "UNSTAGED\n").unwrap();
+
+    // (command, text both must print, text neither may print)
+    for (cmd, shown, hidden) in [
+        ("grep -w 'x()' a.txt; echo end", "x() y", "0 matches"),
+        ("grep -Fw -e '--bar' a.txt; echo end", "--bar", "0 matches"),
+        ("grep -E 'a+?' a.txt; echo end", "aa", "0 matches"),
+        ("grep foo missing.txt a.txt; echo end", "foo one", "0 matches"),
+        ("grep foo bin.dat; echo end", "matches", "examined)\nend"),
+        ("cat bin.dat && echo NEXT", "NEXT", "skipped"),
+        ("head -1 bin.dat && echo NEXT", "NEXT", "end"),
+        ("cat /dev/null && echo NEXT", "NEXT", "regular"),
+        ("git diff; echo end", "UNSTAGED", "STAGED\n+STAGED"),
+        ("git diff b.txt; echo end", "end", "STAGED"),
+        ("git diff --staged; echo end", "+STAGED", "UNSTAGED"),
+        ("cd sub; git diff c.txt; echo end", "UNSTAGED", "no changes"),
+        ("git diff --stat; echo end", "c.txt", "b.txt"),
+        ("grep -l foo a.txt; echo end", "a.txt", "scope"),
+    ] {
+        let (native, rewritten) = native_and_rewritten(&home, dir, cmd);
+        for out in [Some(native.clone()), rewritten.clone()].into_iter().flatten() {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(text.contains(shown), "{cmd}: {text}");
+            assert!(!text.contains(hidden), "{cmd}: {text}");
+            assert_eq!(out.status.code(), native.status.code(), "{cmd}: {text}");
+        }
+        let Some(out) = rewritten else { continue };
+        if cmd.starts_with("cat") || cmd.starts_with("head") {
+            assert_eq!(out.stdout, native.stdout, "{cmd}");
+        } else if cmd.contains("--stat") || cmd.contains("-l ") {
+            assert!(out.stdout.len() <= native.stdout.len(), "{cmd}");
+        }
+    }
+
+    // An unresolved conflict prints git's combined format.
+    let commit = |msg: &str| git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", msg]);
+    commit("one");
+    git(&["checkout", "-qb", "other", "HEAD~1"]);
+    fs::write(dir.join("b.txt"), "OTHER\n").unwrap();
+    commit("two");
+    let merge = Command::new("git").args(["merge", "-q", "@{-1}"]).current_dir(dir).output().unwrap();
+    assert!(!merge.status.success(), "the merge must conflict");
+    for cmd in ["git diff; echo end", "git diff b.txt; echo end"] {
+        let (native, rewritten) = native_and_rewritten(&home, dir, cmd);
+        assert!(String::from_utf8_lossy(&native.stdout).contains("++<<<<<<<"));
+        assert_eq!(rewritten.expect(cmd).stdout, native.stdout, "{cmd}");
+    }
+    let small = home.command(&["diff", "--unstaged", "--max-tokens", "10"]).current_dir(dir).output().unwrap();
+    assert!(String::from_utf8_lossy(&small.stdout).contains("lines omitted"));
+    fs::write(dir.join("b.txt"), "MERGED\n").unwrap();
+    commit("merge");
+    let (native, rewritten) = native_and_rewritten(&home, dir, "git show HEAD; echo end");
+    assert_eq!(rewritten.unwrap().stdout, native.stdout);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_prometheus-kit"))
+        .args(["search", "foo", "missing.txt", "a.txt"])
+        .current_dir(dir)
+        .env("HOME", &home.home)
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&status.stderr).contains("missing.txt"));
+}
+
+#[test]
+fn small_searches_and_diffs_print_the_native_form() {
+    let home = MetricsHome::new("native_form");
+    let file = home.repo.join("n.txt");
+    fs::write(&file, "alpha\nNEEDLE one\n").unwrap();
+    let run = |args: &[&str]| {
+        String::from_utf8(home.command(args).current_dir(&home.repo).output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(run(&["search", "NEEDLE", "n.txt"]), "2:NEEDLE one\n");
+    fs::write(home.repo.join("m.txt"), "NEEDLE two\n").unwrap();
+    assert_eq!(run(&["search", "NEEDLE", "n.txt", "m.txt"]), "m.txt:1:NEEDLE two\nn.txt:2:NEEDLE one\n");
+    // A directory search still says which files its filters left out.
+    assert!(run(&["search", "NEEDLE", "."]).contains("hidden=false"));
+    // Annotations, absence and cut results keep the kit's own form.
+    assert!(run(&["search", "NEEDLE", "n.txt", "--symbols"]).contains("scope:"));
+    assert!(run(&["search", "ABSENT", "."]).starts_with("0 matches"));
+    fs::write(&file, "NEEDLE\n".repeat(50)).unwrap();
+    assert!(run(&["search", "NEEDLE", "n.txt", "--max-per-file", "2"]).contains("omitted"));
 }
 
 #[test]
@@ -1776,12 +1995,15 @@ fn keep_log_rewrite_runs_runner_once_and_preserves_raw_log() {
              printf 'err-1\\n' >&2\n\
              printf 'out-2\\r\\n'\n\
              printf '\\033[31mRED\\033[0m\\n'\n\
+             i=0; while [ $i -lt 200 ]; do echo 'same filler line'; i=$((i+1)); done\n\
              printf '\\377\\376tail'\n\
              exit 23\n",
             marker.display()
         ),
     );
-    let expected_raw: &[u8] = b"out-1\nerr-1\nout-2\r\n\x1b[31mRED\x1b[0m\n\xff\xfetail";
+    let mut expected_raw = b"out-1\nerr-1\nout-2\r\n\x1b[31mRED\x1b[0m\n".to_vec();
+    expected_raw.extend_from_slice("same filler line\n".repeat(200).as_bytes());
+    expected_raw.extend_from_slice(b"\xff\xfetail");
 
     // Consume the real hook reply, then execute the rewritten command.
     let ev = keep_log_event("dotnet test | tail -40", &home.repo);
@@ -1844,7 +2066,7 @@ fn keep_log_short_success_and_plain_compact_writes_no_log() {
     fake_executable(&fakebin, "npm", "#!/bin/sh\nprintf 'all tests passed\\n'\nexit 0\n");
     let path = fixture_path(&fakebin);
 
-    // A short successful keep-log run still keeps the raw log.
+    // Output no longer than its summary is printed whole and leaves no log.
     let out = home
         .command(&["compact", "--mode", "test", "--keep-log", "--", "npm", "test"])
         .env("PATH", &path)
@@ -1852,17 +2074,12 @@ fn keep_log_short_success_and_plain_compact_writes_no_log() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let log_path = stdout
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("log: "))
-        .expect("keep-log leads with the log pointer");
-    assert_eq!(fs::read(log_path).unwrap(), b"all tests passed\n");
+    assert_eq!(out.stdout, b"all tests passed\n");
 
     // An ordinary non-truncated short command spills nothing.
     let kit_logs = home.runtime.join("prometheus").join("kit-logs");
     let before = fs::read_dir(&kit_logs).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(before, 0);
     let plain = home
         .command(&["compact", "--mode", "test", "--", "npm", "test"])
         .env("PATH", &path)
