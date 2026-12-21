@@ -1865,7 +1865,10 @@ pub fn evaluate_shell_policy(
     }
     let rewritten = rewrite_command_str(command, &kit_bin, rtk_active, event_cwd).or_else(|| {
         // Compound lines are never worth a denial, and `rtk` rewrites them itself.
-        if transparent && !rtk_active {
+        // Cursor's reply says `allow` for the whole line, which could approve
+        // the commands around the rewritten one.
+        let approves_line = ambient.rewrite_host == Some(crate::hook_decide::Host::Cursor);
+        if transparent && !rtk_active && !approves_line {
             rewrite_compound_str(command, &kit_bin, event_cwd)
         } else {
             None

@@ -1685,6 +1685,20 @@ fn compound_rewrite_runs_like_the_original_and_attributes_bytes_to_the_host() {
 }
 
 #[test]
+fn cursor_never_approves_the_rest_of_a_compound_line() {
+    let home = MetricsHome::new("cursor_compound");
+    let reply = |command: &str| -> Value {
+        let ev = serde_json::json!({
+            "hook_event_name": "preToolUse", "tool_name": "Shell", "session_id": "s",
+            "tool_input": {"command": command}, "cwd": home.repo.to_str().unwrap(),
+        });
+        serde_json::from_slice(&home.hook("cursor", &ev).stdout).unwrap()
+    };
+    assert_eq!(reply("cat a.txt")["permission"], "allow");
+    assert_eq!(reply("cat a.txt; touch x"), serde_json::json!({}));
+}
+
+#[test]
 fn opencode_rewrites_only_when_the_plugin_asks() {
     let home = MetricsHome::new("oc_rewrite");
     let event = |command: &str, rewrite: bool| {
