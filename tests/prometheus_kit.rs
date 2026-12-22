@@ -2387,23 +2387,6 @@ fn keep_log_spawn_failures_use_shell_status() {
 }
 
 #[cfg(windows)]
-fn walkdir_names(root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                out.push(entry.path().display().to_string());
-                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    stack.push(entry.path());
-                }
-            }
-        }
-    }
-    out
-}
-
-#[cfg(windows)]
 #[test]
 fn keep_log_windows_private_route_writes_log() {
     let home = MetricsHome::new("keeplog_win");
@@ -2419,24 +2402,24 @@ fn keep_log_windows_private_route_writes_log() {
             "cmd",
             "/d",
             "/c",
-            "echo O&1>&2 echo E",
+            // The filler makes the raw capture longer than its pointer +
+            // summary: since core-v21 a capture that costs no more than
+            // the rendered form is printed raw and the log is dropped,
+            // so a two-line fixture would never see the pointer.
+            "echo O&1>&2 echo E&for /l %i in (1,1,200) do @echo same filler line",
         ])
         .env("TEMP", &wintemp)
         .env("TMP", &wintemp)
-        .env("PROMETHEUS_KIT_ROUTE_DEBUG", "1")
         .env("PROMETHEUS_KIT_NO_METRICS", "1")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    let log = lines.first().and_then(|l| l.strip_prefix("log: ")).unwrap_or_else(|| {
-        let created: Vec<String> = walkdir_names(&wintemp);
-        panic!(
-            "log pointer missing; stdout={stdout:?} stderr={:?} wintemp={created:?}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
+    let log = lines
+        .first()
+        .and_then(|l| l.strip_prefix("log: "))
+        .unwrap_or_else(|| panic!("log pointer missing; stdout={stdout:?}"));
     let bytes = fs::read(log).expect("private log readable");
     let text = String::from_utf8_lossy(&bytes);
     assert!(text.contains('O') && text.contains('E'), "log={text:?}");
