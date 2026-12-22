@@ -2893,25 +2893,36 @@ mod tests {
     #[test]
     fn compound_lines_rewrite_only_the_eligible_commands() {
         let rw = |cmd: &str| rewrite_compound_str(cmd, "KIT", Some(Path::new("/work")));
+        // Slice specs are quoted for the host shell: POSIX single quotes on
+        // Unix; on Windows these args carry no whitespace or shell-special
+        // characters, so `quote_windows` emits them bare (and refuses any
+        // arg that would need quoting it cannot express).
+        let q = |spec: &str| -> String {
+            if cfg!(windows) {
+                spec.to_owned()
+            } else {
+                format!("'{spec}'")
+            }
+        };
         for (cmd, want) in [
-            ("cat a.txt; echo hi", "KIT slice 'a.txt:1-' --no-line-numbers; echo hi"),
+            ("cat a.txt; echo hi", format!("KIT slice {} --no-line-numbers; echo hi", q("a.txt:1-"))),
             (
                 "echo one && sed -n '1,5p' a.rs && echo two",
-                "echo one && KIT slice 'a.rs:1-5' --no-line-numbers && echo two",
+                format!("echo one && KIT slice {} --no-line-numbers && echo two", q("a.rs:1-5")),
             ),
             (
                 "ls\n# note; cat x\nhead -5 a.txt\n",
-                "ls\n# note; cat x\nKIT slice 'a.txt:1-5' --no-line-numbers\n",
+                format!("ls\n# note; cat x\nKIT slice {} --no-line-numbers\n", q("a.txt:1-5")),
             ),
             (
                 "cd sub && cat a.txt; pytest -q 2>&1 | tail -3",
-                "cd sub && KIT slice 'a.txt:1-' --no-line-numbers; KIT compact --mode test --keep-log -- pytest -q",
+                format!("cd sub && KIT slice {} --no-line-numbers; KIT compact --mode test --keep-log -- pytest -q", q("a.txt:1-")),
             ),
-            ("echo 'x; cat a' ; cat b", "echo 'x; cat a' ; KIT slice 'b:1-' --no-line-numbers"),
-            ("make 2>&1; cat b", "make 2>&1; KIT slice 'b:1-' --no-line-numbers"),
-            ("true || cat b", "true || KIT slice 'b:1-' --no-line-numbers"),
+            ("echo 'x; cat a' ; cat b", format!("echo 'x; cat a' ; KIT slice {} --no-line-numbers", q("b:1-"))),
+            ("make 2>&1; cat b", format!("make 2>&1; KIT slice {} --no-line-numbers", q("b:1-"))),
+            ("true || cat b", format!("true || KIT slice {} --no-line-numbers", q("b:1-"))),
         ] {
-            assert_eq!(rw(cmd).as_deref(), Some(want), "{cmd}");
+            assert_eq!(rw(cmd).as_deref(), Some(want.as_str()), "{cmd}");
         }
         let grep = rw("grep -n foo a.txt; ls").expect("nothing reads this status");
         assert!(grep.starts_with("KIT search ") && grep.ends_with("; ls"), "{grep}");

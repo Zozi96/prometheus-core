@@ -1809,7 +1809,12 @@ fn rewritten_commands_never_hide_what_the_original_shows() {
     ] {
         let (native, rewritten) = native_and_rewritten(&home, dir, cmd);
         for out in [Some(native.clone()), rewritten.clone()].into_iter().flatten() {
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            // What the user sees is both streams: GNU grep prints its
+            // "binary file matches" notice on stderr when stdout is piped,
+            // while the kit prints its equivalent note on stdout. Comparing
+            // stdout alone would flag the native side, not the rewrite.
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
             assert!(text.contains(shown), "{cmd}: {text}");
             assert!(!text.contains(hidden), "{cmd}: {text}");
             assert_eq!(out.status.code(), native.status.code(), "{cmd}: {text}");
@@ -1828,7 +1833,13 @@ fn rewritten_commands_never_hide_what_the_original_shows() {
     git(&["checkout", "-qb", "other", "HEAD~1"]);
     fs::write(dir.join("b.txt"), "OTHER\n").unwrap();
     commit("two");
-    let merge = Command::new("git").args(["merge", "-q", "@{-1}"]).current_dir(dir).output().unwrap();
+    // git wants a committer identity even to start a merge that will
+    // conflict; the fixture HOME has no .gitconfig, so pass it like `commit`.
+    let merge = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "merge", "-q", "@{-1}"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
     assert!(!merge.status.success(), "the merge must conflict");
     for cmd in ["git diff; echo end", "git diff b.txt; echo end"] {
         let (native, rewritten) = native_and_rewritten(&home, dir, cmd);
@@ -2391,7 +2402,11 @@ fn keep_log_windows_private_route_writes_log() {
             "cmd",
             "/d",
             "/c",
-            "echo O&1>&2 echo E",
+            // The filler makes the raw capture longer than its pointer +
+            // summary: since core-v21 a capture that costs no more than
+            // the rendered form is printed raw and the log is dropped,
+            // so a two-line fixture would never see the pointer.
+            "echo O&1>&2 echo E&for /l %i in (1,1,200) do @echo same filler line",
         ])
         .env("TEMP", &wintemp)
         .env("TMP", &wintemp)
@@ -2404,7 +2419,7 @@ fn keep_log_windows_private_route_writes_log() {
     let log = lines
         .first()
         .and_then(|l| l.strip_prefix("log: "))
-        .expect("log pointer");
+        .unwrap_or_else(|| panic!("log pointer missing; stdout={stdout:?}"));
     let bytes = fs::read(log).expect("private log readable");
     let text = String::from_utf8_lossy(&bytes);
     assert!(text.contains('O') && text.contains('E'), "log={text:?}");
