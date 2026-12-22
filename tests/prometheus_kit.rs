@@ -2899,3 +2899,192 @@ fn hook_omp_rewrites_guards_unlocks_and_records_metrics() {
     assert!(parsed["by_rule"].get("reread-denial").is_none(), "{parsed}");
     assert!(parsed["by_rule"].get("inline-dump-denial").is_none(), "{parsed}");
 }
+
+#[test]
+fn hook_stdio_processes_multiple_events_and_exits_cleanly_on_eof() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let home = MetricsHome::new("hermes-stdio");
+    let cwd = home.repo.to_str().unwrap();
+    let events = vec![
+        serde_json::json!({
+            "event_name": "PreToolUse",
+            "tool_name": "read_file",
+            "tool_input": {"path": "README.md"},
+            "cwd": cwd,
+            "session_id": "stdio-s1",
+        })
+        .to_string(),
+        serde_json::json!({
+            "event_name": "PreToolUse",
+            "tool_name": "read_file",
+            "tool_input": {"path": ".env"},
+            "cwd": cwd,
+            "session_id": "stdio-s1",
+        })
+        .to_string(),
+        serde_json::json!({
+            "event_name": "PreToolUse",
+            "tool_name": "terminal",
+            "tool_input": {"command": "git status"},
+            "cwd": cwd,
+            "session_id": "stdio-s1",
+        })
+        .to_string(),
+        "{not valid json".to_string(),
+    ];
+
+    let mut expected = Vec::new();
+    for ev in &events {
+        let out = Command::new(env!("CARGO_BIN_EXE_prometheus-kit"))
+            .args(["hook", "hermes"])
+            .env("HOME", &home.home)
+            .env("USERPROFILE", &home.home)
+            .env("XDG_STATE_HOME", home.home.join(".local/state"))
+            .env("PROMETHEUS_KIT_NO_METRICS", "1")
+            .env("PROMETHEUS_KIT_RTK_COEXIST", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                child.stdin.take().unwrap().write_all(ev.as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let line: Value = serde_json::from_slice(&out.stdout).unwrap();
+        expected.push(line);
+    }
+    assert_eq!(expected[1]["action"], "approve");
+    assert_eq!(expected[2]["action"], "modify");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prometheus-kit"))
+        .args(["hook", "--stdio", "hermes"])
+        .env("HOME", &home.home)
+        .env("USERPROFILE", &home.home)
+        .env("XDG_STATE_HOME", home.home.join(".local/state"))
+        .env("PROMETHEUS_KIT_NO_METRICS", "1")
+        .env("PROMETHEUS_KIT_RTK_COEXIST", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    for (idx, ev) in events.iter().enumerate() {
+        writeln!(stdin, "{ev}").unwrap();
+        stdin.flush().unwrap();
+        let mut reply_line = String::new();
+        let n = reader.read_line(&mut reply_line).unwrap();
+        assert!(n > 0, "expected reply line for event {idx}");
+        let got: Value = serde_json::from_str(reply_line.trim()).unwrap();
+        assert_eq!(got, expected[idx], "event {idx} reply mismatch");
+    }
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn hook_stdio_handles_invalid_utf8_blank_lines_and_broken_pipe() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let home = MetricsHome::new("hermes-stdio-edge");
+    let cwd = home.repo.to_str().unwrap();
+    let valid_ev = serde_json::json!({
+        "event_name": "PreToolUse",
+        "tool_name": "read_file",
+        "tool_input": {"path": ".env"},
+        "cwd": cwd,
+        "session_id": "stdio-edge-1",
+    })
+    .to_string();
+
+    let oneshot_invalid: Value = {
+        let out = Command::new(env!("CARGO_BIN_EXE_prometheus-kit"))
+            .args(["hook", "hermes"])
+            .env("HOME", &home.home)
+            .env("USERPROFILE", &home.home)
+            .env("XDG_STATE_HOME", home.home.join(".local/state"))
+            .env("PROMETHEUS_KIT_NO_METRICS", "1")
+            .env("PROMETHEUS_KIT_RTK_COEXIST", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                c.stdin.take().unwrap().write_all(b"\xff\xfe")?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prometheus-kit"))
+        .args(["hook", "--stdio", "hermes"])
+        .env("HOME", &home.home)
+        .env("USERPROFILE", &home.home)
+        .env("XDG_STATE_HOME", home.home.join(".local/state"))
+        .env("PROMETHEUS_KIT_NO_METRICS", "1")
+        .env("PROMETHEUS_KIT_RTK_COEXIST", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Blank line yields one JSON reply line (no framing desync or hang).
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
+    let mut blank_reply = String::new();
+    assert!(reader.read_line(&mut blank_reply).unwrap() > 0);
+    let _: Value = serde_json::from_str(blank_reply.trim()).unwrap();
+
+    // 2. Invalid UTF-8 bytes yield the same fail-closed reply as one-shot mode.
+    stdin.write_all(b"\xff\xfe\n").unwrap();
+    stdin.flush().unwrap();
+    let mut utf8_reply = String::new();
+    assert!(reader.read_line(&mut utf8_reply).unwrap() > 0);
+    let got_utf8: Value = serde_json::from_str(utf8_reply.trim()).unwrap();
+    assert_eq!(got_utf8, oneshot_invalid);
+
+    // 3. Worker stays alive and answers subsequent valid event.
+    writeln!(stdin, "{valid_ev}").unwrap();
+    stdin.flush().unwrap();
+    let mut ok_reply = String::new();
+    assert!(reader.read_line(&mut ok_reply).unwrap() > 0);
+    let got_ok: Value = serde_json::from_str(ok_reply.trim()).unwrap();
+    assert_eq!(got_ok["action"], "approve");
+
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    // 4. BrokenPipe on stdout exits cleanly with code 0.
+    let mut bp_child = Command::new(env!("CARGO_BIN_EXE_prometheus-kit"))
+        .args(["hook", "--stdio", "hermes"])
+        .env("HOME", &home.home)
+        .env("USERPROFILE", &home.home)
+        .env("XDG_STATE_HOME", home.home.join(".local/state"))
+        .env("PROMETHEUS_KIT_NO_METRICS", "1")
+        .env("PROMETHEUS_KIT_RTK_COEXIST", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(bp_child.stdout.take());
+    let mut bp_stdin = bp_child.stdin.take().unwrap();
+    let _ = writeln!(bp_stdin, "{valid_ev}");
+    let _ = bp_stdin.flush();
+    drop(bp_stdin);
+    assert_eq!(bp_child.wait().unwrap().code(), Some(0));
+}

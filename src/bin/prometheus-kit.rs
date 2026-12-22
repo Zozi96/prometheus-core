@@ -34,7 +34,7 @@ use prometheus_core::slice::{
     parse_and_execute_slices_partial, parse_spec, render_slice_json, render_slice_text,
     SliceOptions, SliceTarget, DEFAULT_SLICE_MAX_TOKENS,
 };
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 const MAIN_USAGE: &str = "\
@@ -1124,10 +1124,12 @@ fn run_map(raw: &[String]) -> i32 {
 }
 
 const HOOK_USAGE: &str = "\
-usage: prometheus-kit hook <claude|cursor|devin|droid|muse|omp|opencode|antigravity|grok|hermes>
+usage: prometheus-kit hook [--stdio] <claude|cursor|devin|droid|muse|omp|opencode|antigravity|grok|hermes>
 
 Reads one hook event JSON object from stdin and prints the host reply JSON
-(secret guard, large-read/reread advisory, and shell auto-rewrite).";
+(secret guard, large-read/reread advisory, and shell auto-rewrite).
+With --stdio, reads one JSON event object per line and flushes one compact
+JSON reply line per event until EOF.";
 
 const DROID_MODE_USAGE: &str = "\
 usage: prometheus-kit droid-mode <on|off> [--config <path>] [--home <dir>]
@@ -1143,11 +1145,15 @@ Print local totals by host and rule. --since keeps only recent rows. Set PROMETH
 
 fn run_hook_cmd(raw: &[String]) -> i32 {
     let mut host: Option<String> = None;
+    let mut stdio = false;
     for arg in raw {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{HOOK_USAGE}");
                 return 0;
+            }
+            "--stdio" => {
+                stdio = true;
             }
             _ if arg.starts_with('-') => {
                 eprintln!("prometheus-kit hook: unknown option `{arg}`\n{}", usage_hint(HOOK_USAGE));
@@ -1170,6 +1176,45 @@ fn run_hook_cmd(raw: &[String]) -> i32 {
         eprintln!("prometheus-kit hook: unsupported host `{host}`\n{}", usage_hint(HOOK_USAGE));
         return 2;
     };
+    if stdio {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut writer = BufWriter::new(stdout.lock());
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => return 0,
+                Ok(_) => {}
+                Err(_) => return 1,
+            }
+            if buf.ends_with(b"\n") {
+                buf.pop();
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+            }
+            // Pass blank lines and invalid UTF-8 bytes directly to run_hook so every input
+            // line produces exactly one fail-closed JSON reply (preserving 1:1 framing).
+            let reply = match std::panic::catch_unwind(|| run_hook(host, &buf)) {
+                Ok(value) => value,
+                Err(_) => panic_fallback(host),
+            };
+            if buf.capacity() > 64 * 1024 {
+                buf.clear();
+                buf.shrink_to(4096);
+            }
+            let rendered = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_string());
+            let write_res = writeln!(writer, "{rendered}").and_then(|()| writer.flush());
+            if let Err(err) = write_res {
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    return 0;
+                }
+                return 1;
+            }
+        }
+    }
     let mut buf = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut buf);
     let reply = match std::panic::catch_unwind(|| run_hook(host, &buf)) {
