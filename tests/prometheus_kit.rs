@@ -1809,7 +1809,12 @@ fn rewritten_commands_never_hide_what_the_original_shows() {
     ] {
         let (native, rewritten) = native_and_rewritten(&home, dir, cmd);
         for out in [Some(native.clone()), rewritten.clone()].into_iter().flatten() {
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            // What the user sees is both streams: GNU grep prints its
+            // "binary file matches" notice on stderr when stdout is piped,
+            // while the kit prints its equivalent note on stdout. Comparing
+            // stdout alone would flag the native side, not the rewrite.
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
             assert!(text.contains(shown), "{cmd}: {text}");
             assert!(!text.contains(hidden), "{cmd}: {text}");
             assert_eq!(out.status.code(), native.status.code(), "{cmd}: {text}");
@@ -1828,7 +1833,13 @@ fn rewritten_commands_never_hide_what_the_original_shows() {
     git(&["checkout", "-qb", "other", "HEAD~1"]);
     fs::write(dir.join("b.txt"), "OTHER\n").unwrap();
     commit("two");
-    let merge = Command::new("git").args(["merge", "-q", "@{-1}"]).current_dir(dir).output().unwrap();
+    // git wants a committer identity even to start a merge that will
+    // conflict; the fixture HOME has no .gitconfig, so pass it like `commit`.
+    let merge = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "merge", "-q", "@{-1}"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
     assert!(!merge.status.success(), "the merge must conflict");
     for cmd in ["git diff; echo end", "git diff b.txt; echo end"] {
         let (native, rewritten) = native_and_rewritten(&home, dir, cmd);
@@ -2376,6 +2387,23 @@ fn keep_log_spawn_failures_use_shell_status() {
 }
 
 #[cfg(windows)]
+fn walkdir_names(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                out.push(entry.path().display().to_string());
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
 #[test]
 fn keep_log_windows_private_route_writes_log() {
     let home = MetricsHome::new("keeplog_win");
@@ -2395,16 +2423,20 @@ fn keep_log_windows_private_route_writes_log() {
         ])
         .env("TEMP", &wintemp)
         .env("TMP", &wintemp)
+        .env("PROMETHEUS_KIT_ROUTE_DEBUG", "1")
         .env("PROMETHEUS_KIT_NO_METRICS", "1")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    let log = lines
-        .first()
-        .and_then(|l| l.strip_prefix("log: "))
-        .expect("log pointer");
+    let log = lines.first().and_then(|l| l.strip_prefix("log: ")).unwrap_or_else(|| {
+        let created: Vec<String> = walkdir_names(&wintemp);
+        panic!(
+            "log pointer missing; stdout={stdout:?} stderr={:?} wintemp={created:?}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
     let bytes = fs::read(log).expect("private log readable");
     let text = String::from_utf8_lossy(&bytes);
     assert!(text.contains('O') && text.contains('E'), "log={text:?}");
